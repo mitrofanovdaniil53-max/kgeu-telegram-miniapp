@@ -29,6 +29,28 @@ function isValidIsoDate(value) {
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
+// Accept timetable dates only inside a sane window so arbitrary dates cannot be
+// used to bypass the edge cache and hammer the upstream KGEU API.
+function isScheduleDateInWindow(value) {
+  const year = Number(String(value).slice(0, 4));
+  const currentYear = new Date().getUTCFullYear();
+  return year >= 2020 && year <= currentYear + 2;
+}
+
+// Optional per-IP limiter. Active only when a Workers Rate Limiting binding
+// named SCHEDULE_LIMITER exists (see backend/wrangler.toml); otherwise a no-op,
+// so deploying this code without the binding changes nothing.
+async function scheduleRateLimited(request, env, scope) {
+  if (!env || !env.SCHEDULE_LIMITER || typeof env.SCHEDULE_LIMITER.limit !== 'function') return false;
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  try {
+    const result = await env.SCHEDULE_LIMITER.limit({ key: scope + ':' + ip });
+    return !result.success;
+  } catch (error) {
+    return false; // a limiter failure must never take the timetable down
+  }
+}
+
 function hex(buffer) {
   return [...new Uint8Array(buffer)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -578,8 +600,11 @@ export default {
     if (url.pathname === '/api/rasp' && request.method === 'GET') {
       const groupId = url.searchParams.get('idGroup') || '';
       const sdate = url.searchParams.get('sdate') || '';
-      if (!/^\d{1,10}$/.test(groupId) || Number(groupId) <= 0 || !isValidIsoDate(sdate)) {
+      if (!/^\d{1,10}$/.test(groupId) || Number(groupId) <= 0 || !isValidIsoDate(sdate) || !isScheduleDateInWindow(sdate)) {
         return json(request, { ok: false, error: 'invalid_schedule_query' }, 400);
+      }
+      if (await scheduleRateLimited(request, env, 'rasp')) {
+        return json(request, { ok: false, error: 'rate_limited' }, 429);
       }
       try {
         const upstreamUrl = new URL('https://kabinet.kgeu.ru/api/Rasp');
@@ -607,6 +632,9 @@ export default {
       const year = url.searchParams.get('year') || '2026-2027';
       if (!/^\d{4}-\d{4}$/.test(year)) {
         return json(request, { ok: false, error: 'invalid_year' }, 400);
+      }
+      if (await scheduleRateLimited(request, env, 'groups')) {
+        return json(request, { ok: false, error: 'rate_limited' }, 429);
       }
       try {
         const upstream = await fetch(

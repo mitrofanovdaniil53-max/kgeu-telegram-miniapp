@@ -2897,6 +2897,16 @@ async function handleMessageNew(
 }
 
 
+// Constant-time string comparison for secrets (avoids timing side channels).
+function safeEqual(a, b) {
+  const x = String(a == null ? '' : a);
+  const y = String(b == null ? '' : b);
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x.charCodeAt(i) || 0) ^ (y.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
 /* =========================================================
    CALLBACK API
 ========================================================= */
@@ -2973,8 +2983,8 @@ export default {
     /*
      * CONFIRMATION
      *
-     * В VK Callback API должен быть:
-     * 907c494e
+     * Код подтверждения берётся только из секрета CONFIRMATION_CODE
+     * (Cloudflare secrets). Запасного значения в коде нет.
      */
     if (
       update?.type ===
@@ -2984,11 +2994,63 @@ export default {
         "VK CALLBACK CONFIRMATION"
       );
 
+      if (!env.CONFIRMATION_CODE) {
+        console.error(
+          "CONFIRMATION_CODE secret is missing"
+        );
+        return new Response(
+          "not configured",
+          {
+            status: 500,
+          }
+        );
+      }
+
       return new Response(
-        env.CONFIRMATION_CODE ||
-          "907c494e",
+        env.CONFIRMATION_CODE,
         {
           status: 200,
+        }
+      );
+    }
+
+    /*
+     * Проверка подлинности события VK.
+     * Включается, когда заданы секреты VK_CALLBACK_SECRET
+     * (Secret key в настройках Callback API) и/или VK_GROUP_ID.
+     * Так секрет можно выкатить без простоя: сначала Worker-секрет,
+     * затем Secret key в VK.
+     */
+    if (
+      env.VK_CALLBACK_SECRET &&
+      !safeEqual(
+        update?.secret,
+        env.VK_CALLBACK_SECRET
+      )
+    ) {
+      console.error(
+        "VK CALLBACK REJECTED: bad secret"
+      );
+      return new Response(
+        "forbidden",
+        {
+          status: 403,
+        }
+      );
+    }
+
+    if (
+      env.VK_GROUP_ID &&
+      String(update?.group_id ?? "") !==
+        String(env.VK_GROUP_ID)
+    ) {
+      console.error(
+        "VK CALLBACK REJECTED: bad group_id"
+      );
+      return new Response(
+        "forbidden",
+        {
+          status: 403,
         }
       );
     }

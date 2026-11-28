@@ -10,3 +10,17 @@ database_id = "e6fccc0d-11ff-43f0-be47-6f15159780dd"
 # Store the bot token as a Worker secret, not in source code:
 # npx wrangler secret put TELEGRAM_BOT_TOKEN
 # Cloudflare Worker backend
+
+# Optional rate limiting for /api/rasp and /api/groups.
+# Disabled by default: uncommenting this is a Cloudflare configuration change
+# and takes effect only on the next Worker deploy. The code is a no-op while
+# the SCHEDULE_LIMITER binding is absent. Requires Wrangler 4.36.0+.
+# The limit is per IP per Cloudflare location. One app load makes 5 /api/rasp
+# calls and students share campus Wi-Fi (one IP), so keep this generous: it is
+# an anti-abuse ceiling, not a per-user quota.
+# [[ratelimits]]
+# name = "SCHEDULE_LIMITER"
+# namespace_id = "1001"
+#   [ratelimits.simple]
+#   limit = 600
+#   period = 60
