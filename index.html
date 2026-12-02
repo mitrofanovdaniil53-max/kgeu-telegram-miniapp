@@ -1665,6 +1665,14 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
 
 
 </style>
+<style id="kgeu-tap-targets">
+/* Enlarge tap areas to 44x44 without changing the visual size or layout. */
+.top-shell .icon-btn, .kgeu-note-icon { position: relative; }
+.top-shell .icon-btn::after { content: ""; position: absolute; inset: -4px; }
+.kgeu-note-icon::after { content: ""; position: absolute; inset: -7px; }
+.tabs .tab { position: relative; }
+.tabs .tab::after { content: ""; position: absolute; left: 0; right: 0; top: -3px; bottom: -3px; }
+</style>
 </head>
 <body>
 <div class="wrap">
