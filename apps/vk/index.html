@@ -3948,7 +3948,13 @@ html.vk-light .kgeu-note-icon { color:#667085; }
         serviceSetAutoSyncStatus('Автосинхронизация включена.','ok');
       }
     }catch(e){
+      if(/vk_auth_expired/.test(String(e&&e.message||''))){
+        // VK launch params are valid for 1 hour; only reopening the app issues new ones.
+        window.__kgeuSyncAuthExpired=true;
+        serviceSetAutoSyncStatus('Сессия VK устарела. Закрой и снова открой приложение, чтобы продолжить синхронизацию. Изменения сохранены на этом устройстве.','error');
+      }else{
       serviceSetAutoSyncStatus('Автосинхронизация ждёт подключения: '+String(e&&e.message||'ошибка сети')+'. Изменения сохранены локально.','error');
+      }
     }finally{
       serviceAutoSyncRunning=false;
       if(serviceAutoSyncAgain){
@@ -3964,11 +3970,13 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     document.addEventListener('visibilitychange',function(){
       if(document.visibilityState==='visible') serviceAutoSync('visible');
     });
-    // Poll frequently while visible so other open devices reflect cloud changes quickly.
-    // This is a lightweight fallback to push notifications; background tabs are skipped.
+    // Poll while visible so other open devices reflect cloud changes. The interval is long on
+    // purpose: the shared Workers Free quota is 100 000 requests/day for ALL users, and the
+    // app also syncs immediately on return to the app (visibilitychange) and on every local edit.
     setInterval(function(){
+      if(window.__kgeuSyncAuthExpired)return;
       if(document.visibilityState==='visible'&&navigator.onLine!==false) serviceAutoSync('periodic');
-    },5000);
+    },45000);
     setTimeout(function(){serviceAutoSync('startup');},1400);
   }
   function serviceSyncPackage(expectedRevision){
@@ -6061,6 +6069,10 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (e) {
       if (String(e && e.message || '') === 'sync_revision_conflict') {
         setStatus('Облако изменилось во время записи. Локальные изменения сохранены; обнови данные и выбери версию перед повторной записью.', e.message);
+      } else if (/vk_auth_expired/.test(String(e && e.message || ''))) {
+        // VK launch params live 1 hour; only reopening the app issues new ones.
+        window.__kgeuSyncAuthExpired = true;
+        setStatus('Сессия VK устарела. Закрой и снова открой приложение, чтобы продолжить синхронизацию. Данные на этом устройстве сохранены.');
       } else {
         setStatus('Синхронизация пока недоступна', e.message);
       }
@@ -6397,8 +6409,12 @@ document.addEventListener("DOMContentLoaded", () => {
   renderSharedServiceView();
   syncNow('startup');
   setInterval(function () {
+    if (window.__kgeuSyncAuthExpired) return;
     if (document.visibilityState === 'visible' && navigator.onLine !== false) syncNow('periodic');
-  }, 10000);
+  }, 45000);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && !window.__kgeuSyncAuthExpired) syncNow('visible');
+  });
   window.addEventListener('online', function () { syncNow('online'); });
 })();
 </script>
