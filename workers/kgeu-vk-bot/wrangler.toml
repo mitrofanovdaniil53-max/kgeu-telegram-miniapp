@@ -1,0 +1,19 @@
+# Configuration of the production Worker `kgeu-vk-bot` (VK community bot), as deployed.
+# No secrets here: VK_TOKEN (and optionally CONFIRMATION_CODE, VK_CALLBACK_SECRET) are
+# Worker secrets (npx wrangler secret put VK_TOKEN).
+name = "kgeu-vk-bot"
+main = "worker.js"
+compatibility_date = "2026-09-06"
+workers_dev = true
+
+# Same KV namespace as `kgeu-schedule-bot` (binding KGEU_SCHEDULE there). VK-only keys
+# carry the `vk-` prefix; shared prefixes are filtered by record owner (vkId).
+[[kv_namespaces]]
+binding = "KGEU_VK_USERS"
+id = "87175b854c484339ad1954a53e0de951"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true

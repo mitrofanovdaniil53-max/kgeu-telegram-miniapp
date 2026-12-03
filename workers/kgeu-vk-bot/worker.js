@@ -19,6 +19,7 @@ const TZ = "Europe/Moscow";
 
 const DAILY_HOUR = 7;
 const CRON_MINUTES = 5;
+const DAILY_SEND_BUDGET = 40;
 
 const USER_PREFIX = "user:";
 const GROUP_CACHE_KEY = "cache:groups";
@@ -1785,10 +1786,29 @@ async function sendDailyNotifications(
       .push(user);
   }
 
+  // Cloudflare Free: 50 outbound requests per run. A group is started only if its
+  // schedule request and all its messages fit; the rest waits for the next 5-minute
+  // tick of the 07:00–07:59 window (runCron).
+  const budget = { left: DAILY_SEND_BUDGET };
+  let complete = true;
+
   for (
     const [groupId, groupUsers]
     of byGroup
   ) {
+    // KV writes are limited to 1 000 per day for the whole account, so delivery is
+    // recorded once per group and day, not once per user. Keys carry the `vk-` prefix:
+    // the Telegram bot shares this KV namespace.
+    const groupDailyKey = `vk-daily-sent:${groupId}:${date}`;
+    if (await env.KGEU_VK_USERS.get(groupDailyKey)) continue;
+
+    const cost = 1 + groupUsers.length;
+    if (cost > budget.left && budget.left < DAILY_SEND_BUDGET) {
+      complete = false;
+      break;
+    }
+    budget.left -= cost;
+
     let lessons;
 
     try {
@@ -1806,12 +1826,6 @@ async function sendDailyNotifications(
 
       continue;
     }
-
-    // KV writes are limited to 1 000 per day for the whole account, so delivery is
-    // recorded once per group and day, not once per user. The digest runs on a single
-    // cron tick, so a per-group marker is enough to avoid duplicates.
-    const groupDailyKey = `daily-sent:${groupId}:${date}`;
-    if (await env.KGEU_VK_USERS.get(groupDailyKey)) continue;
 
     for (const user of groupUsers) {
       const text =
@@ -1841,6 +1855,8 @@ async function sendDailyNotifications(
 
     await env.KGEU_VK_USERS.put(groupDailyKey, "1", { expirationTtl: 2 * 24 * 60 * 60 });
   }
+
+  return complete;
 }
 
 
@@ -1928,7 +1944,7 @@ async function handlePersonalReminders(request, env) {
       const page = await env.KGEU_VK_USERS.list({ prefix, cursor, limit: 1000 });
       for (const item of page.keys || []) {
         const reminder = await env.KGEU_VK_USERS.get(item.name, "json");
-        if (reminder && Number(reminder.fireAt) > Date.now()) reminders.push(reminder);
+        if (reminder && String(reminder.vkId) === String(vkId) && Number(reminder.fireAt) > Date.now()) reminders.push(reminder);
       }
       cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
@@ -1988,14 +2004,16 @@ async function handlePersonalReminders(request, env) {
     return personalReminderJson(request, { ok: false, error: "invalid_reminder_id" }, 400);
   }
   const key = personalReminderKey(vkId, id);
-  if (!await env.KGEU_VK_USERS.get(key)) {
+  const stored = await env.KGEU_VK_USERS.get(key, "json");
+  if (!stored || String(stored.vkId) !== String(vkId)) {
     return personalReminderJson(request, { ok: false, error: "reminder_not_found" }, 404);
   }
   await env.KGEU_VK_USERS.delete(key);
   return personalReminderJson(request, { ok: true, deleted: true });
 }
 
-const PERSONAL_NEXT_KEY = "personal-reminders:next";
+// The Telegram bot shares this KV namespace and owns `personal-reminders:next`.
+const PERSONAL_NEXT_KEY = "vk-personal-reminders:next";
 const PERSONAL_SAFETY_SCAN_MINUTES = 30;
 
 async function readPersonalNextFire(env) {
@@ -2034,6 +2052,8 @@ async function processPersonalReminders(env, now = Date.now(), { force = false }
       } catch (_) {
         reminder = null;
       }
+      // Telegram reminders live under the same prefix (shared namespace): skip them.
+      if (reminder && reminder.telegramId != null && reminder.vkId == null) continue;
       if (!reminder || !/^\d+$/.test(String(reminder.vkId || "")) ||
           !Number.isFinite(Number(reminder.fireAt))) {
         await env.KGEU_VK_USERS.delete(item.name);
@@ -2279,7 +2299,9 @@ const CHANGE_CHECK_FIRST_HOUR = 6;
 const CHANGE_CHECK_LAST_HOUR = 22;
 
 function notificationPlan(parts) {
-  const daily = parts.hour === DAILY_HOUR && parts.minute < CRON_MINUTES;
+  // The digest window is the whole 07:00 hour: a run that ran out of its request
+  // budget continues on the next tick; a finished day costs one KV read per tick.
+  const daily = parts.hour === DAILY_HOUR;
   const changes = parts.hour >= CHANGE_CHECK_FIRST_HOUR &&
     parts.hour <= CHANGE_CHECK_LAST_HOUR &&
     parts.minute % CHANGE_CHECK_EVERY_MINUTES < CRON_MINUTES;
@@ -2291,6 +2313,12 @@ async function runCron(env, now = new Date()) {
   const parts = moscowParts(now);
   const plan = notificationPlan(parts);
 
+  const dailyDoneKey = "vk-job:daily:" + isoDateInMoscow(now);
+  if (plan.daily && await env.KGEU_VK_USERS.get(dailyDoneKey)) plan.daily = false;
+  // A digest tick already uses most of the 50-request budget; the digest carries the
+  // fresh timetable anyway, so the change check waits for the 07:30 tick.
+  if (plan.daily) plan.changes = false;
+
   if (plan.daily || plan.changes) {
     let users;
     try {
@@ -2300,7 +2328,9 @@ async function runCron(env, now = new Date()) {
       users = null;
     }
     if (users) {
-      if (plan.daily) await sendDailyNotifications(env, now, users);
+      if (plan.daily && await sendDailyNotifications(env, now, users)) {
+        await env.KGEU_VK_USERS.put(dailyDoneKey, "1", { expirationTtl: 2 * 24 * 60 * 60 });
+      }
       if (plan.changes) await sendChangeNotifications(env, now, users);
     }
   }
@@ -2712,7 +2742,6 @@ async function callbackSecret(env) {
 }
 
 async function callbackSecretRegistered(env) {
-  if (env.VK_CALLBACK_SECRET) return true;
   const now = Date.now();
   if (callbackRegisteredCache.value || now - callbackRegisteredCache.checkedAt < 60 * 1000) return callbackRegisteredCache.value;
   let value = false;
@@ -2721,13 +2750,26 @@ async function callbackSecretRegistered(env) {
   return value;
 }
 
+async function markCallbackSecretRegistered(env) {
+  try { await env.KGEU_VK_USERS.put(CALLBACK_REGISTERED_KEY, "1"); } catch (_) { return; }
+  callbackRegisteredCache = { value: true, checkedAt: Date.now() };
+  console.log("callback secret confirmed by VK; events without it are now rejected");
+}
+
+// Order-independent rollout: until VK has been seen sending our key, events of our
+// community are accepted as before, so neither a deploy nor a half-finished manual
+// setup (key typed in VK before or after the Worker secret) takes the bot offline.
+// The first event carrying the right key switches the bot to strict mode for good.
 async function isTrustedCallback(update, env) {
   if (!update || typeof update !== "object") return false;
   if (update.group_id != null && Number(update.group_id) !== COMMUNITY_ID) return false;
-  if (update.secret != null && update.secret !== "") {
-    return constantTimeEqual(update.secret, await callbackSecret(env));
+  const registered = await callbackSecretRegistered(env);
+  const hasSecret = update.secret != null && update.secret !== "";
+  if (hasSecret && constantTimeEqual(update.secret, await callbackSecret(env))) {
+    if (!registered) await markCallbackSecretRegistered(env);
+    return true;
   }
-  return !(await callbackSecretRegistered(env));
+  return !registered;
 }
 
 async function ensureCallbackSecret(env) {

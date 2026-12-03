@@ -17,17 +17,17 @@ test('personal reminders are isolated by Telegram account and capped', () => {
   assert.ok(worker.includes("!['GET', 'POST', 'DELETE'].includes(request.method)"));
 });
 
-test('personal reminders run on the one-minute cron without replacing the five-minute job', () => {
+test('personal reminders and notification jobs share the one-minute cron budget', () => {
   assert.ok(worker.includes("controller.cron === '* * * * *'"));
-  assert.ok(worker.includes('ctx.waitUntil(processPersonalReminders(env))'));
-  assert.ok(worker.includes('await runNotificationsJob(env);'));
+  assert.ok(worker.includes('await processPersonalReminders(env, Date.now(), { budget })'));
+  assert.ok(worker.includes('await runNotificationsJob(env, new Date(), budget)'));
 });
 
 test('daily timetable is sent at 07:00 Moscow time and deduplicated per group/day', () => {
   assert.ok(worker.includes('const DAILY_HOUR = 7'));
   assert.ok(worker.includes('parts.hour === DAILY_HOUR'));
-  assert.ok(worker.includes('`daily-sent:${groupId}:${dateStr}`'));
-  assert.ok(worker.includes('sendDailyNotifications(env, users, todayStr)'));
+  assert.ok(worker.includes('`job:daily:${today}`'));
+  assert.ok(worker.includes('runDailyJob(env, budget, users, job.state, job.date)'));
 });
 
 test('notification categories have independent user preferences', () => {

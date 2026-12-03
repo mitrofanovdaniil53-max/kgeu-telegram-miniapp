@@ -10,26 +10,41 @@ Canonical source for Cloudflare Worker `kgeu-schedule-bot`: `workers/kgeu-schedu
 
 ## Cron triggers
 
-Configure **both** triggers:
+Configure **both** triggers (they are also in `wrangler.toml`):
 
 ```text
-*/5 * * * *
 * * * * *
+*/5 * * * *
 ```
 
 The Worker distinguishes them using `controller.cron`:
-- Every 5 minutes: the daily timetable at 07:00 Europe/Moscow and, from 06:00 to 22:59, a schedule-change check every 30 minutes. Other ticks exit without touching KV.
-- Every minute: personal one-off reminders created in the Mini App. Idle minutes cost one KV read (the `personal-reminders:next` marker); KV `list` runs only when a reminder is due and as a safety scan every 15 minutes.
+- Every minute: personal reminders first, then the notification jobs: the 07:00 Europe/Moscow digest (window 07:00–07:59) and, from 06:00 to 22:59, one schedule-change check per half hour. A run spends at most 45 outbound requests (Cloudflare Free allows 50 per invocation: Telegram sends and schedule requests both count) and stores where it stopped in `job:daily:<date>` / `job:changes:<date>T<HHMM>`; the next minute continues. A finished job costs one KV read per minute.
+- Every 5 minutes: webhook-secret upkeep only.
+
+Users who blocked the bot (Telegram answers 403) are flagged once (`unreachableAt` in the profile) and skipped; the flag is cleared when they write to the bot again.
 
 Retired in December 2026: lesson reminders 15 minutes before class (they needed a full user scan every 5 minutes, beyond the Cloudflare Free KV budget) and the public `/cron` and `/api/me` routes.
+
+## KV keys (namespace shared with `kgeu-vk-bot`)
+
+Both bots are bound to the same KV namespace. Keys are kept apart:
+
+| Key | Owner |
+|---|---|
+| `user:<id>` | both: Telegram profiles have `telegramId`, VK profiles `vkId`; each bot reads only its own |
+| `personal-reminder:<id>:<uuid>` | both: filtered by `telegramId` / `vkId`; neither bot deletes the other's |
+| `personal-reminders:next`, `job:*`, `schedule-snapshot:*`, `schedule-change:*`, `webhook-secret:registered:v1` | Telegram |
+| `vk-personal-reminders:next`, `vk-job:*`, `vk-daily-sent:*`, `snapshot:*`, `cache:groups`, `callback-secret:registered:v1` | VK |
+
+Profile keys `user:<id>` would collide only if a Telegram and a VK user had the same numeric ID; this is not handled.
 
 ## KV budget (Cloudflare Free, shared by the whole account)
 
 | Operation | Daily limit | This bot, approx. |
 |---|---|---|
-| `list` | 1 000 | ~35 (user scans) + ~100 (reminder scans) |
-| writes | 1 000 | 1 per group for the 07:00 digest, 1 per changed group/date, reminders created |
-| reads | 100 000 | 1 440 (reminder marker) + users × ~35 |
+| `list` | 1 000 | ~35–70 (user scans) + ~100 (reminder scans) |
+| writes | 1 000 | 1–2 per job window (~70), snapshots of changed schedules, reminders created, blocked users once |
+| reads | 100 000 | 1 440 (reminder marker) + ~1 000 (job markers) + users × scans |
 
 ## Personal reminder API
 

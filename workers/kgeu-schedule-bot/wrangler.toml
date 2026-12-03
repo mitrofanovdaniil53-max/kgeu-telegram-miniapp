@@ -1,0 +1,20 @@
+# Configuration of the production Worker `kgeu-schedule-bot` (Telegram bot), as deployed.
+# No secrets here: BOT_TOKEN is a Worker secret (npx wrangler secret put BOT_TOKEN).
+name = "kgeu-schedule-bot"
+main = "worker.js"
+compatibility_date = "2026-08-31"
+workers_dev = true
+
+# One KV namespace for the whole account, shared with `kgeu-vk-bot` (binding
+# KGEU_VK_USERS). The bots keep their keys apart: see README "KV keys".
+[[kv_namespaces]]
+binding = "KGEU_SCHEDULE"
+id = "87175b854c484339ad1954a53e0de951"
+
+# Every minute: personal reminders, then the resumable 07:00 digest / change-check jobs.
+# Every 5 minutes: webhook-secret upkeep only.
+[triggers]
+crons = ["* * * * *", "*/5 * * * *"]
+
+[observability]
+enabled = true
