@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Моё расписание</title>
   <!-- Telegram Mini App v11 · v8 stability pass: Liquid Glass-inspired UI -->
@@ -1391,6 +1391,11 @@ html.tg-light, html.vk-light {
   }
 }
 
+  /* Pinch-zoom is allowed again (accessibility). iOS zooms into inputs whose text is
+     smaller than 16px; keep form fields at 16px there so focusing a field does not zoom. */
+  @supports (-webkit-touch-callout: none) {
+    input, select, textarea { font-size: max(16px, 1em); }
+  }
 </style>
 
 <script>
@@ -3273,8 +3278,11 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
   const STUDENT_SERVICE_BACKUP_KEY = 'kgeu_student_service_backup_v1';
   const STUDENT_SERVICE_SYNC_KEY = 'kgeu_student_service_sync_v1';
   const STUDENT_SERVICE_ENDPOINT_KEY = 'kgeu_student_service_endpoint_v1';
-  function serviceSyncEndpoint(){try{return String(localStorage.getItem(STUDENT_SERVICE_ENDPOINT_KEY)||'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev').trim().replace(/\/+$/,'');}catch(e){return 'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev';}}
-  function serviceSetSyncEndpoint(value){try{localStorage.setItem(STUDENT_SERVICE_ENDPOINT_KEY,String(value||'').trim().replace(/\/+$/,''));}catch(e){}}
+  // The API address is fixed: signed Telegram/VK credentials must never be sent to a
+  // user-entered server. A previously saved custom address is discarded.
+  const STUDENT_SERVICE_API='https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev';
+  try{localStorage.removeItem(STUDENT_SERVICE_ENDPOINT_KEY);}catch(e){}
+  function serviceSyncEndpoint(){return STUDENT_SERVICE_API;}
   function serviceTelegramInitData(){try{return (window.Telegram&&window.Telegram.WebApp&&window.Telegram.WebApp.initData)?String(window.Telegram.WebApp.initData):'';}catch(e){return '';}}
   async function serviceSyncRequest(path, options){
     const endpoint=serviceSyncEndpoint();
@@ -3299,8 +3307,21 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
       ? expectedRevision : Number(meta.lastServerRevision||0);
     return await serviceSyncRequest('/api/sync',{method:'POST',body:JSON.stringify(payload)});
   }
-  async function servicePullFromBackend(){
-    return await serviceSyncRequest('/api/sync',{method:'GET'});
+  // knownRevision lets the server answer "notModified" without sending the whole
+  // state document, which keeps periodic polling cheap for traffic and battery.
+  async function servicePullFromBackend(knownRevision){
+    const query=Number.isSafeInteger(knownRevision)&&knownRevision>0?'?knownRevision='+knownRevision:'';
+    return await serviceSyncRequest('/api/sync'+query,{method:'GET'});
+  }
+  function serviceSyncErrorText(code){
+    const messages={
+      payload_too_large:'Данные слишком большие для облака (обычно из-за крупных файлов в записях ЖБС). Удали или замени большие вложения — локально всё сохранено.',
+      telegram_init_data_expired:'Сессия Telegram устарела. Закрой и снова открой мини-приложение, чтобы продолжить синхронизацию.',
+      telegram_init_data_invalid:'Telegram не подтвердил запуск приложения. Открой его заново из бота.',
+      rate_limited:'Слишком много запросов. Синхронизация продолжится через минуту.',
+      server_error:'Сервер временно недоступен.'
+    };
+    return messages[code]||'';
   }
   function serviceHasLocalContent(){
     const notes=(typeof kgeuPersonalData!=='undefined'&&kgeuPersonalData.notes&&typeof kgeuPersonalData.notes==='object')?Object.keys(kgeuPersonalData.notes).length:0;
@@ -3513,7 +3534,11 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
       // request is in flight must be visible to the decision made after the pull.
       const localRevisionAtPullStart=serviceLocalRevision;
       let meta=serviceSyncMeta();
-      const remote=await servicePullFromBackend();
+      const knownRevision=serviceHasLocalContent()?Number(meta.lastServerRevision||0):0;
+      let remote=await servicePullFromBackend(knownRevision);
+      // "Not modified" carries no state document; fetch it in full only if the local
+      // copy was emptied meanwhile and has to be restored from the cloud.
+      if(remote&&remote.notModified&&!serviceHasLocalContent())remote=await servicePullFromBackend();
       // Refresh metadata and content after GET: the first snapshot may now be stale.
       meta=serviceSyncMeta();
       const localChangedDuringPull=serviceLocalRevision!==localRevisionAtPullStart;
@@ -3578,7 +3603,8 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
       if(String(e&&e.message||'')==='sync_revision_conflict'){
         serviceSetAutoSyncStatus('Облако изменилось во время записи. Локальные изменения сохранены; открой «Синхронизация» и сравни версии перед повторной записью.','conflict');
       }else{
-        serviceSetAutoSyncStatus('Автосинхронизация ждёт подключения: '+String(e&&e.message||'ошибка сети')+'. Изменения сохранены локально.','error');
+        const code=String(e&&e.message||'');
+        serviceSetAutoSyncStatus((serviceSyncErrorText(code)||('Автосинхронизация ждёт подключения: '+(code||'ошибка сети')+'.'))+' Изменения сохранены локально.','error');
       }
     }finally{
       serviceAutoSyncRunning=false;
@@ -3595,11 +3621,11 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
     document.addEventListener('visibilitychange',function(){
       if(document.visibilityState==='visible') serviceAutoSync('visible');
     });
-    // Poll frequently while visible so other open devices reflect cloud changes quickly.
-    // This is a lightweight fallback to push notifications; background tabs are skipped.
+    // Poll every 30 s while visible (plus on return to the app and after each local
+    // edit). Unchanged polls are answered with a tiny "notModified" response.
     setInterval(function(){
       if(document.visibilityState==='visible'&&navigator.onLine!==false) serviceAutoSync('periodic');
-    },5000);
+    },30000);
     setTimeout(function(){serviceAutoSync('startup');},1400);
   }
   function serviceProfileSnapshot(){
@@ -3992,6 +4018,10 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
       return false;
     }
   }
+  const SERVICE_CLOUD_BUDGET_BYTES=750000;
+  function serviceFitsCloudBudget(extra){
+    try{return new Blob([JSON.stringify(serviceData)]).size+String(extra||'').length<=SERVICE_CLOUD_BUDGET_BYTES;}catch(e){return true;}
+  }
   function serviceReadFile(file){
     return new Promise(function(resolve){
       if(!file){resolve({name:'',data:''});return;}
@@ -4003,7 +4033,7 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
         return;
       }
       // Preserve filenames for non-image files, but avoid oversized localStorage payloads.
-      if(file.size>1500000){toast('Файл больше 1,5 МБ — сохраню только его название. Фото автоматически сжимаются.');resolve({name:file.name,data:''});return;}
+      if(file.size>300000){toast('Файл больше 300 КБ — сохраню только его название. Фото автоматически сжимаются.');resolve({name:file.name,data:''});return;}
       const r=new FileReader();r.onload=function(){resolve({name:file.name,data:String(r.result||'')});};r.onerror=function(){resolve({name:file.name,data:''});};r.readAsDataURL(file);
     });
   }
@@ -4578,7 +4608,7 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
     return '<div class="service-page"><section class="service-hero"><div class="service-kicker">Мой сервис</div><h1 class="service-title">Синхронизация</h1><div class="service-sub">Изменения синхронизируются автоматически при сохранении, возвращении в приложение и восстановлении интернета. Ручные действия остаются для диагностики и восстановления. Перед восстановлением локальная копия сохраняется автоматически.</div><div class="service-actions"><button class="service-btn" data-service-action="service-home">← Мой сервис</button><button class="service-btn" data-service-action="data">Данные</button></div></section>'+
       '<section class="service-card"><div class="service-section-title"><h2>Состояние</h2><span id="service-sync-status" class="service-status '+(m.dirty?'today':'done')+'">'+(m.dirty?'Есть локальные изменения':'Локально сохранено')+'</span></div><div class="service-data-grid"><div class="service-data-box"><strong>Локально</strong><span>источник данных</span></div><div class="service-data-box"><strong>'+serviceEsc(device||'—')+'</strong><span>ID устройства</span></div><div class="service-data-box"><strong>'+serviceData.tasks.length+'</strong><span>задач</span></div><div class="service-data-box"><strong>'+serviceData.deadlines.length+'</strong><span>дедлайнов</span></div></div><p class="service-data-note">Последнее локальное изменение: '+serviceEsc(localTime)+' · последняя успешная синхронизация: '+serviceEsc(serverTime)+'.</p></section>'+
       '<section class="service-card"><h2 style="margin:0 0 5px">Связать Telegram и VK</h2><p class="service-data-note">Создай одноразовый код на этом устройстве, затем введи его в VK. Код связывает аккаунты безопасно и не заменяет данные автоматически.</p>'+linkCodeHtml+'<div class="service-actions"><button class="service-btn primary" data-service-action="create-vk-link-code">Создать код привязки VK</button></div><p id="service-link-feedback" class="service-data-note"></p></section>'+
-      '<section class="service-card"><h2 style="margin:0 0 5px">Worker API</h2><p class="service-data-note">Адрес Cloudflare Worker. Для облачного обмена нужны маршруты <code>/api/health</code> и <code>/api/sync</code> с проверкой Telegram initData.</p><div class="service-form-row"><input id="service-sync-endpoint" class="service-input" type="url" inputmode="url" placeholder="https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev" value="'+serviceEsc(endpoint)+'"></div><div class="service-actions"><button class="service-btn" data-service-action="save-sync-endpoint">Сохранить адрес</button><button class="service-btn" data-service-action="check-sync">Проверить связь</button><button class="service-btn primary" data-service-action="sync-now">Отправить в облако</button><button class="service-btn" data-service-action="pull-cloud">Получить из облака</button><button class="service-btn" data-service-action="merge-cloud">Объединить версии</button></div><p id="service-sync-feedback" class="service-data-note">'+(endpoint?(tg?'Telegram initData доступен':'Telegram initData пока не доступен в этом окружении'):'Worker пока не настроен.')+'</p></section>'+
+      '<section class="service-card"><h2 style="margin:0 0 5px">Облачная синхронизация</h2><p class="service-data-note">Данные хранятся на этом устройстве и в облаке сервиса. Доступ к облаку подтверждается подписью Telegram или VK.</p><div class="service-actions"><button class="service-btn" data-service-action="check-sync">Проверить связь</button><button class="service-btn primary" data-service-action="sync-now">Отправить в облако</button><button class="service-btn" data-service-action="pull-cloud">Получить из облака</button><button class="service-btn" data-service-action="merge-cloud">Объединить версии</button></div><p id="service-sync-feedback" class="service-data-note">'+(endpoint?(tg?'Telegram initData доступен':'Telegram initData пока не доступен в этом окружении'):'Worker пока не настроен.')+'</p></section>'+
       '<section class="service-card"><h2 style="margin:0 0 5px">Безопасность</h2><p class="service-data-note">Клиент не передаёт доверенный userId из localStorage. В Telegram Mini App сервер должен проверять <code>Telegram.WebApp.initData</code>; данные <code>initDataUnsafe</code> нельзя считать доверенными. До проверки сервером никакая облачная запись не считается авторизованной.</p></section>'+
       '<section class="service-card"><h2 style="margin:0 0 5px">Ручной пакет</h2><p class="service-data-note">Если backend недоступен, JSON-пакет по-прежнему можно сохранить как резервную копию.</p><div class="service-actions"><button class="service-btn" data-service-action="export-sync">Экспортировать пакет</button></div></section></div>';
   }
@@ -4670,11 +4700,6 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
       if(a==='analytics'){document.getElementById('app').innerHTML=serviceRenderAnalytics();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
       if(a==='data'){document.getElementById('app').innerHTML=serviceRenderData();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
       if(a==='sync'){document.getElementById('app').innerHTML=serviceRenderSync();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
-      if(a==='save-sync-endpoint'){
-        const input=document.getElementById('service-sync-endpoint');
-        serviceSetSyncEndpoint(input?input.value:'');
-        document.getElementById('app').innerHTML=serviceRenderSync();serviceBind();toast(serviceSyncEndpoint()?'Адрес Worker сохранён':'Адрес Worker очищен');return;
-      }
       if(a==='create-vk-link-code'){
         const feedback=document.getElementById('service-link-feedback');if(feedback)feedback.textContent='Создаю одноразовый код…';
         try{
@@ -4779,7 +4804,11 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
         const file=document.getElementById('social-file').files[0];
         const rec={id:'s_'+Date.now(),date:document.getElementById('social-date').value||isoDate(new Date()),points:Math.floor(serviceNonNegativeNumber(document.getElementById('social-points').value,0)),title:document.getElementById('social-title').value.trim()||'Мероприятие',note:document.getElementById('social-note').value.trim(),fileName:file?file.name:'',fileData:''};
         if(!rec.points){toast('Укажи количество социальных баллов');return;}
-        const f=await serviceReadFile(file);rec.fileData=f.data;
+        const f=await serviceReadFile(file);
+        // The cloud accepts at most ~900 KB for all service data together. Keep the
+        // attachment only while the whole data set still fits, otherwise keep its name.
+        if(f.data&&!serviceFitsCloudBudget(f.data)){toast('Файл не поместится в облачную синхронизацию (лимит около 750 КБ на все данные сервиса) — сохраню только его название.');f.data='';}
+        rec.fileData=f.data;
         let attachmentSkipped=false;
         if(rec.fileData){
           const candidate=Object.assign({},serviceData,{hostel:Object.assign({},serviceData.hostel,{social:serviceData.hostel.social.concat([rec])})});

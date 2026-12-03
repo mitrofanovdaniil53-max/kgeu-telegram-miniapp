@@ -21,15 +21,14 @@ function createStateDb(initialEnvelope) {
         async first() {
           if (statement.startsWith('SELECT state_json FROM account_state')) return { state_json: stateJson };
           if (statement.startsWith('SELECT provider_user_id FROM account_identities')) return null;
-          if (statement.startsWith('SELECT revision FROM account_state')) return { revision };
-          throw new Error('Unexpected fake D1 first query: ' + statement);
-        },
-        async run() {
           if (statement.startsWith('INSERT INTO account_state')) {
             stateJson = String(params[1]);
             revision += 1;
-            return { meta: { changes: 1 } };
+            return { revision };
           }
+          throw new Error('Unexpected fake D1 first query: ' + statement);
+        },
+        async run() {
           if (statement.startsWith('UPDATE accounts SET updated_at')) return { meta: { changes: 1 } };
           throw new Error('Unexpected fake D1 run query: ' + statement);
         }

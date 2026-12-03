@@ -6,6 +6,7 @@ Canonical source for Cloudflare Worker `kgeu-schedule-bot`: `workers/kgeu-schedu
 
 - KV namespace: `KGEU_SCHEDULE`
 - Secret: `BOT_TOKEN`
+- Webhook secret: derived from `BOT_TOKEN` (HMAC) and registered with Telegram by the bot itself on the first 5-minute cron tick after deploy (`setWebhook` with the same URL and `secret_token`; marker `webhook-secret:registered:v1` in KV). After that every update must carry `X-Telegram-Bot-Api-Secret-Token`, otherwise 401. A wrong header is always rejected. Optional override: secret `WEBHOOK_SECRET` (then register it with `setWebhook` yourself). If `BOT_TOKEN` is ever rotated, delete the KV marker so the bot registers the new derived secret.
 
 ## Cron triggers
 
@@ -17,10 +18,18 @@ Configure **both** triggers:
 ```
 
 The Worker distinguishes them using `controller.cron`:
-- Every 5 minutes: class reminders, schedule-change detection and daily timetable delivery at 07:00 Europe/Moscow.
-- Every minute: personal one-off reminders created in the Mini App.
+- Every 5 minutes: the daily timetable at 07:00 Europe/Moscow and, from 06:00 to 22:59, a schedule-change check every 30 minutes. Other ticks exit without touching KV.
+- Every minute: personal one-off reminders created in the Mini App. Idle minutes cost one KV read (the `personal-reminders:next` marker); KV `list` runs only when a reminder is due and as a safety scan every 15 minutes.
 
-The currently inspected production Worker had no Cron Triggers configured. This PR does not deploy the Worker or change production schedules.
+Retired in December 2026: lesson reminders 15 minutes before class (they needed a full user scan every 5 minutes, beyond the Cloudflare Free KV budget) and the public `/cron` and `/api/me` routes.
+
+## KV budget (Cloudflare Free, shared by the whole account)
+
+| Operation | Daily limit | This bot, approx. |
+|---|---|---|
+| `list` | 1 000 | ~35 (user scans) + ~100 (reminder scans) |
+| writes | 1 000 | 1 per group for the 07:00 digest, 1 per changed group/date, reminders created |
+| reads | 100 000 | 1 440 (reminder marker) + users × ~35 |
 
 ## Personal reminder API
 
@@ -38,16 +47,8 @@ Date and time are interpreted in `Europe/Moscow`. The Worker limits each account
 
 Separate toggles:
 - Daily text timetable at 07:00 Moscow time.
-- Class reminder 15 minutes before start.
 - Schedule changes / replacements.
 
-## Rollout checklist
+## Rollout
 
-1. Review PR and wait for CI.
-2. Deploy `workers/kgeu-schedule-bot/worker.js` to the existing `kgeu-schedule-bot` Worker.
-3. Preserve `BOT_TOKEN` and `KGEU_SCHEDULE` bindings.
-4. Add both Cron Triggers above.
-5. Test create/list/delete and delivery from a real Telegram account that has started the bot.
-6. Separately verify daily timetable, class reminders and change notifications.
-
-Never expose bot tokens, signed initData or user IDs in logs or repository files.
+See `docs/SECURITY-ROLLOUT-2026-12.md`. Never expose bot tokens, signed initData or user IDs in logs or repository files.

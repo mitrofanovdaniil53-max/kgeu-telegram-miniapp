@@ -1,5 +1,73 @@
 const MAX_BODY_BYTES = 900_000;
+// Raw request limits (checked before JSON parsing so oversized bodies cost no CPU).
+const MAX_SYNC_REQUEST_BYTES = 1_200_000;
+const MAX_LINK_REQUEST_BYTES = 4_096;
+const MAX_REPORT_REQUEST_BYTES = 9 * 1024 * 1024;
 const SYNC_ENVELOPE_VERSION = 1;
+
+// Only these error codes are returned to clients. Anything else (for example a D1
+// error text) becomes `server_error` so internal details never leak.
+const PUBLIC_ERROR_STATUS = {
+  database_not_configured: 503,
+  vk_auth_unavailable: 503,
+  telegram_auth_unavailable: 401,
+  telegram_init_data_invalid: 401,
+  telegram_init_data_expired: 401,
+  telegram_user_missing: 401,
+  vk_auth_invalid: 401,
+  vk_auth_expired: 401,
+  auth_required: 401,
+  payload_too_large: 413,
+  rate_limited: 429,
+  link_rate_limited: 429,
+  provider_already_linked: 409,
+  link_requires_other_platform: 409,
+  sync_revision_conflict: 409,
+  invalid_json: 400,
+  invalid_payload: 400,
+  service_data_missing: 400,
+  invalid_expected_revision: 400,
+  link_code_invalid: 400,
+  link_code_expired_or_invalid: 400,
+};
+
+function publicError(error) {
+  const code = error && typeof error.message === 'string' ? error.message : '';
+  if (Object.prototype.hasOwnProperty.call(PUBLIC_ERROR_STATUS, code)) {
+    return { code, status: PUBLIC_ERROR_STATUS[code] };
+  }
+  console.error('unexpected worker error', error && error.name, code.slice(0, 200));
+  return { code: 'server_error', status: 500 };
+}
+
+async function readJsonBody(request, maxBytes) {
+  const declared = Number(request.headers.get('Content-Length') || 0);
+  if (declared > maxBytes) throw new Error('payload_too_large');
+  const text = await request.text();
+  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error('payload_too_large');
+  try { return JSON.parse(text); } catch (_) { throw new Error('invalid_json'); }
+}
+
+// Optional Cloudflare Workers Rate Limiting bindings (see wrangler.toml). When a
+// binding is missing or the limiter itself fails, requests are allowed: rate
+// limiting must never take the service down.
+async function enforceRateLimit(binding, key) {
+  if (!binding || typeof binding.limit !== 'function') return;
+  let outcome;
+  try { outcome = await binding.limit({ key }); } catch (_) { return; }
+  if (outcome && outcome.success === false) throw new Error('rate_limited');
+}
+
+function clientIp(request) {
+  return request.headers.get('CF-Connecting-IP') || 'unknown';
+}
+
+// The upstream timetable is only meaningful around the current academic years.
+function isScheduleDateInRange(value) {
+  const time = new Date(value + 'T00:00:00Z').getTime();
+  const now = Date.now();
+  return time >= Date.UTC(2015, 0, 1) && time <= now + 2 * 366 * 24 * 60 * 60 * 1000;
+}
 
 
 function corsHeaders(request) {
@@ -362,11 +430,14 @@ async function saveAccountState(env, identity, accountId, incoming) {
       }
     }
   }
-  let writeResult;
+  // The revision is taken from the write itself (RETURNING). A separate SELECT could
+  // observe a later write from another device and hand this client a revision whose
+  // content it has never seen, which would let its next CAS write erase that change.
+  let written;
   if (incoming.hasExpectedRevision) {
     // Atomic compare-and-swap: only the revision observed by the client may be replaced.
     // The SELECT guard permits a first insert only when the client observed revision 0.
-    writeResult = await env.DB.prepare(
+    written = await env.DB.prepare(
       `INSERT INTO account_state (account_id, state_json, schema_version, revision, updated_at)
        SELECT ?, ?, ?, 1, ?
        WHERE ? = 0 OR EXISTS (
@@ -377,26 +448,29 @@ async function saveAccountState(env, identity, accountId, incoming) {
          schema_version = excluded.schema_version,
          revision = account_state.revision + 1,
          updated_at = excluded.updated_at
-       WHERE account_state.revision = ?`
+       WHERE account_state.revision = ?
+       RETURNING revision`
     ).bind(
       accountId, JSON.stringify(incoming.envelope), incoming.schemaVersion, now,
       incoming.expectedRevision, accountId, incoming.expectedRevision, incoming.expectedRevision
-    ).run();
-    if (!writeResult.meta || Number(writeResult.meta.changes || 0) !== 1) {
+    ).first();
+    if (!written || !Number.isSafeInteger(Number(written.revision))) {
       throw new Error('sync_revision_conflict');
     }
   } else {
-    // Legacy clients and the account-link merge path may still use unconditional writes.
-    writeResult = await env.DB.prepare(
+    // Legacy clients that predate revisions still use unconditional writes.
+    written = await env.DB.prepare(
       `INSERT INTO account_state (account_id, state_json, schema_version, revision, updated_at)
        VALUES (?, ?, ?, 1, ?)
        ON CONFLICT(account_id) DO UPDATE SET
          state_json = excluded.state_json,
          schema_version = excluded.schema_version,
          revision = account_state.revision + 1,
-         updated_at = excluded.updated_at`
-    ).bind(accountId, JSON.stringify(incoming.envelope), incoming.schemaVersion, now).run();
+         updated_at = excluded.updated_at
+       RETURNING revision`
+    ).bind(accountId, JSON.stringify(incoming.envelope), incoming.schemaVersion, now).first();
   }
+  const newRevision = Number(written && written.revision || 1);
 
   await env.DB.prepare('UPDATE accounts SET updated_at = ? WHERE account_id = ?').bind(now, accountId).run();
 
@@ -426,10 +500,7 @@ async function saveAccountState(env, identity, accountId, incoming) {
     ).run();
   }
 
-  const row = await env.DB.prepare(
-    'SELECT revision FROM account_state WHERE account_id = ? LIMIT 1'
-  ).bind(accountId).first();
-  return { updatedAt: now, revision: Number(row && row.revision || 1) };
+  return { updatedAt: now, revision: newRevision };
 }
 
 async function hashLinkCode(code) {
@@ -447,6 +518,15 @@ function generateLinkCode() {
 
 async function createAccountLinkCode(env, identity, accountId) {
   const now = Date.now();
+  // Housekeeping: expired codes and old attempt windows are technical rows, not user
+  // data. Keep a day of history for debugging and drop the rest.
+  const housekeepingBefore = now - 24 * 60 * 60 * 1000;
+  await env.DB.prepare(
+    'DELETE FROM account_link_codes WHERE expires_at < ?'
+  ).bind(housekeepingBefore).run();
+  await env.DB.prepare(
+    'DELETE FROM account_link_attempts WHERE window_started_at < ?'
+  ).bind(housekeepingBefore).run();
   await env.DB.prepare(
     'UPDATE account_link_codes SET consumed_at = ? WHERE source_account_id = ? AND consumed_at IS NULL'
   ).bind(now, accountId).run();
@@ -509,7 +589,7 @@ async function consumeAccountLinkCode(env, identity, code) {
   }
 
   // Hydrate both accounts (including legacy Telegram storage) before linking.
-  const sourceState = await unpackAccountState(env, sourceAccountId);
+  let sourceState = await unpackAccountState(env, sourceAccountId);
   const targetState = await unpackAccountState(env, currentAccountId);
 
   const existingProviderLink = await env.DB.prepare(
@@ -519,31 +599,45 @@ async function consumeAccountLinkCode(env, identity, code) {
     throw new Error('provider_already_linked');
   }
 
+  // The VK identity may already have its own cloud state (for example, tasks were
+  // created before linking). Merge both accounts into the Telegram/source account
+  // before moving the identity; never reject or overwrite that existing state.
+  // The merge is a CAS write: if a Telegram device syncs meanwhile, re-read and
+  // merge again instead of silently replacing that device's newer data.
+  if (targetState.found) {
+    for (let attempt = 0; ; attempt++) {
+      const sourceEnvelope = sourceState.found ? sourceState : { serviceData: {}, personalData: { version: 1, notes: {} }, profileData: {} };
+      const merged = mergeAccountEnvelopes(sourceEnvelope, targetState);
+      const incoming = normalizeIncoming({
+        schemaVersion: Math.max(Number(sourceState.schemaVersion || 1), Number(targetState.schemaVersion || 1), 4),
+        serviceData: merged.serviceData,
+        personalData: merged.personalData,
+        profileData: merged.profileData,
+        expectedRevision: sourceState.found ? Number(sourceState.revision || 0) : 0
+      });
+      try {
+        await saveAccountState(env, identity, sourceAccountId, incoming);
+        break;
+      } catch (error) {
+        if (!error || error.message !== 'sync_revision_conflict' || attempt >= 2) throw error;
+        sourceState = await unpackAccountState(env, sourceAccountId);
+      }
+    }
+  }
+
+  // Claim the code only after the merge succeeded, so a failed merge does not burn it.
   const claim = await env.DB.prepare(
     'UPDATE account_link_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?'
   ).bind(now, codeHash, now).run();
   if (!claim.meta || Number(claim.meta.changes || 0) !== 1) throw new Error('link_code_expired_or_invalid');
 
-  // The VK identity may already have its own cloud state (for example, tasks were
-  // created before linking). Merge both accounts into the Telegram/source account
-  // before moving the identity; never reject or overwrite that existing state.
-  if (targetState.found) {
-    const sourceEnvelope = sourceState.found ? sourceState : { serviceData: {}, personalData: { version: 1, notes: {} }, profileData: {} };
-    const merged = mergeAccountEnvelopes(sourceEnvelope, targetState);
-    const incoming = normalizeIncoming({
-      schemaVersion: Math.max(Number(sourceState.schemaVersion || 1), Number(targetState.schemaVersion || 1), 4),
-      serviceData: merged.serviceData,
-      personalData: merged.personalData,
-      profileData: merged.profileData
-    });
-    await saveAccountState(env, identity, sourceAccountId, incoming);
-  }
-
+  // One atomic statement moves the identity: there is no moment where it is deleted
+  // but not yet re-inserted.
   await env.DB.prepare(
-    'DELETE FROM account_identities WHERE provider = ? AND provider_user_id = ?'
-  ).bind(identity.provider, identity.userId).run();
-  await env.DB.prepare(
-    'INSERT INTO account_identities (provider, provider_user_id, account_id, linked_at) VALUES (?, ?, ?, ?)'
+    `INSERT INTO account_identities (provider, provider_user_id, account_id, linked_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(provider, provider_user_id) DO UPDATE SET
+       account_id = excluded.account_id,
+       linked_at = excluded.linked_at`
   ).bind(identity.provider, identity.userId, sourceAccountId, now).run();
   await env.DB.prepare(
     'UPDATE accounts SET updated_at = ? WHERE account_id = ?'
@@ -570,7 +664,16 @@ export default {
 
     const url = new URL(request.url);
     if (url.pathname === '/api/health' && request.method === 'GET') {
-      return json(request, { ok: true, service: 'kgeu-student-service', version: 'v23-shared', database: !!env.DB, vkAuthConfigured: !!env.VK_APP_SECRET });
+      return json(request, { ok: true, service: 'kgeu-student-service', version: 'v24-hardened', database: !!env.DB, vkAuthConfigured: !!env.VK_APP_SECRET });
+    }
+
+    const publicProxy = (url.pathname === '/api/rasp' || url.pathname === '/api/groups') && request.method === 'GET';
+    if (publicProxy) {
+      try {
+        await enforceRateLimit(env.RATE_LIMIT_PUBLIC, 'ip:' + clientIp(request));
+      } catch (_) {
+        return json(request, { ok: false, error: 'rate_limited' }, 429);
+      }
     }
 
     // Public read-only proxy for the KGEU timetable API. Mini App WebViews can be
@@ -578,7 +681,7 @@ export default {
     if (url.pathname === '/api/rasp' && request.method === 'GET') {
       const groupId = url.searchParams.get('idGroup') || '';
       const sdate = url.searchParams.get('sdate') || '';
-      if (!/^\d{1,10}$/.test(groupId) || Number(groupId) <= 0 || !isValidIsoDate(sdate)) {
+      if (!/^\d{1,10}$/.test(groupId) || Number(groupId) <= 0 || !isValidIsoDate(sdate) || !isScheduleDateInRange(sdate)) {
         return json(request, { ok: false, error: 'invalid_schedule_query' }, 400);
       }
       try {
@@ -586,7 +689,7 @@ export default {
         upstreamUrl.searchParams.set('idGroup', groupId);
         upstreamUrl.searchParams.set('sdate', sdate);
         const upstream = await fetch(upstreamUrl.toString(), {
-          cf: { cacheTtl: 60, cacheEverything: true },
+          cf: { cacheTtl: 300, cacheEverything: true },
         });
         if (!upstream.ok) {
           return json(request, { ok: false, error: 'schedule_upstream', status: upstream.status }, 502);
@@ -638,9 +741,12 @@ export default {
 
     try {
       const identity = await authenticateIdentity(request, env);
+      const userKey = identity.provider + ':' + identity.userId;
+      await enforceRateLimit(env.RATE_LIMIT_USER, userKey);
       if (telegramReportPath) {
         if (identity.provider !== 'telegram') return json(request, { ok: false, error: 'telegram_only' }, 403);
-        const payload = await request.json();
+        await enforceRateLimit(env.RATE_LIMIT_REPORT, 'report:' + userKey);
+        const payload = await readJsonBody(request, MAX_REPORT_REQUEST_BYTES);
         const filename = String(payload && payload.filename || 'KGEU_отчет_по_баллам.doc')
           .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 100);
         const content = String(payload && payload.content || '');
@@ -694,12 +800,27 @@ export default {
       }
 
       if (linkPath) {
-        const payload = await request.json();
+        const payload = await readJsonBody(request, MAX_LINK_REQUEST_BYTES);
         const result = await consumeAccountLinkCode(env, identity, payload && payload.code);
         return json(request, { ok: true, ...result });
       }
 
       if (request.method === 'GET') {
+        // Cheap poll: when the client already holds the current revision, answer
+        // without reading or sending the (possibly large) state document.
+        const knownRaw = url.searchParams.get('knownRevision');
+        if (knownRaw != null && /^\d{1,15}$/.test(knownRaw)) {
+          const head = await env.DB.prepare(
+            'SELECT revision, updated_at FROM account_state WHERE account_id = ? LIMIT 1'
+          ).bind(accountId).first();
+          if (head && Number(head.revision) === Number(knownRaw)) {
+            return json(request, {
+              ok: true, found: true, notModified: true,
+              revision: Number(head.revision), updatedAt: Number(head.updated_at || 0),
+              provider: identity.provider, accountId,
+            });
+          }
+        }
         const state = await unpackAccountState(env, accountId);
         if (!state.found) return json(request, {
           ok: true, found: false, updatedAt: null, revision: 0,
@@ -723,7 +844,7 @@ export default {
         });
       }
 
-      const payload = await request.json();
+      const payload = await readJsonBody(request, MAX_SYNC_REQUEST_BYTES);
       // Hydrate legacy Telegram data before accepting a write, so older clients cannot
       // accidentally replace an existing account envelope with an empty bootstrap state.
       await unpackAccountState(env, accountId);
@@ -734,13 +855,7 @@ export default {
         accountId, updatedAt: result.updatedAt, revision: result.revision,
       });
     } catch (error) {
-      const code = error && error.message ? error.message : 'server_error';
-      const status = code === 'database_not_configured' || code === 'vk_auth_unavailable' ? 503
-        : code.startsWith('telegram_') || code.startsWith('vk_auth') || code === 'auth_required' ? 401
-        : code === 'payload_too_large' ? 413
-        : code === 'link_rate_limited' ? 429
-        : code === 'target_account_has_data' || code === 'provider_already_linked' || code === 'link_requires_other_platform' || code === 'sync_revision_conflict' ? 409
-        : 400;
+      const { code, status } = publicError(error);
       return json(request, { ok: false, error: code }, status);
     }
   }

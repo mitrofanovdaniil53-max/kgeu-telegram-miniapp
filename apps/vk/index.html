@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Моё расписание</title>
   <!-- VK design update v5: Liquid Glass-inspired UI + SVG settings icon -->
@@ -131,7 +131,8 @@ function kgeuSetNote(subject, value) {
 }
 </script>
 
-<script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
+<!-- @vkontakte/vk-bridge 3.1.0 (MIT), vendored from the npm registry: no third-party CDN at runtime. -->
+<script src="vendor/vk-bridge-3.1.0.min.js"></script>
   <style>
     :root {
       --bg: #f5f7fa;
@@ -1118,6 +1119,11 @@ html.tg-light, html.vk-light {
   }
 }
 
+  /* Pinch-zoom is allowed again (accessibility). iOS zooms into inputs whose text is
+     smaller than 16px; keep form fields at 16px there so focusing a field does not zoom. */
+  @supports (-webkit-touch-callout: none) {
+    input, select, textarea { font-size: max(16px, 1em); }
+  }
 </style>
 
 <script>
@@ -3636,8 +3642,11 @@ html.vk-light .kgeu-note-icon { color:#667085; }
   const STUDENT_SERVICE_BACKUP_KEY = 'kgeu_student_service_backup_v1';
   const STUDENT_SERVICE_SYNC_KEY = 'kgeu_student_service_sync_v1';
   const STUDENT_SERVICE_ENDPOINT_KEY = 'kgeu_student_service_endpoint_v1';
-  function serviceSyncEndpoint(){try{return String(localStorage.getItem(STUDENT_SERVICE_ENDPOINT_KEY)||'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev').trim().replace(/\/+$/,'');}catch(e){return 'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev';}}
-  function serviceSetSyncEndpoint(value){try{localStorage.setItem(STUDENT_SERVICE_ENDPOINT_KEY,String(value||'').trim().replace(/\/+$/,''));}catch(e){}}
+  // The API address is fixed: signed Telegram/VK credentials must never be sent to a
+  // user-entered server. A previously saved custom address is discarded.
+  const STUDENT_SERVICE_API='https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev';
+  try{localStorage.removeItem(STUDENT_SERVICE_ENDPOINT_KEY);}catch(e){}
+  function serviceSyncEndpoint(){return STUDENT_SERVICE_API;}
   function serviceTelegramInitData(){try{return (window.Telegram&&window.Telegram.WebApp&&window.Telegram.WebApp.initData)?String(window.Telegram.WebApp.initData):'';}catch(e){return '';}}
   async function serviceSyncRequest(path, options){
     const endpoint=serviceSyncEndpoint();
@@ -3964,11 +3973,11 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     document.addEventListener('visibilitychange',function(){
       if(document.visibilityState==='visible') serviceAutoSync('visible');
     });
-    // Poll frequently while visible so other open devices reflect cloud changes quickly.
-    // This is a lightweight fallback to push notifications; background tabs are skipped.
+    // In VK this loop exits immediately (the shared sync client below does the work);
+    // it stays for parity with Telegram at the same 30 s cadence.
     setInterval(function(){
       if(document.visibilityState==='visible'&&navigator.onLine!==false) serviceAutoSync('periodic');
-    },5000);
+    },30000);
     setTimeout(function(){serviceAutoSync('startup');},1400);
   }
   function serviceSyncPackage(expectedRevision){
@@ -4515,6 +4524,10 @@ html.vk-light .kgeu-note-icon { color:#667085; }
       return false;
     }
   }
+  const SERVICE_CLOUD_BUDGET_BYTES=750000;
+  function serviceFitsCloudBudget(extra){
+    try{return new Blob([JSON.stringify(serviceData)]).size+String(extra||'').length<=SERVICE_CLOUD_BUDGET_BYTES;}catch(e){return true;}
+  }
   function serviceReadFile(file){
     return new Promise(function(resolve){
       if(!file){resolve({name:'',data:''});return;}
@@ -4526,7 +4539,7 @@ html.vk-light .kgeu-note-icon { color:#667085; }
         return;
       }
       // Preserve filenames for non-image files, but avoid oversized localStorage payloads.
-      if(file.size>1500000){toast('Файл больше 1,5 МБ — сохраню только его название. Фото автоматически сжимаются.');resolve({name:file.name,data:''});return;}
+      if(file.size>300000){toast('Файл больше 300 КБ — сохраню только его название. Фото автоматически сжимаются.');resolve({name:file.name,data:''});return;}
       const r=new FileReader();r.onload=function(){resolve({name:file.name,data:String(r.result||'')});};r.onerror=function(){resolve({name:file.name,data:''});};r.readAsDataURL(file);
     });
   }
@@ -4848,7 +4861,7 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     const tg=serviceTelegramInitData() || (window.KGEU_VK_PLATFORM && /(^|&)vk_user_id=/.test(String(window.location.search||'').replace(/^\?/,'') ) ? 'vk' : '');
     return '<div class="service-page"><section class="service-hero"><div class="service-kicker">Мой сервис</div><h1 class="service-title">Синхронизация</h1><div class="service-sub">Изменения синхронизируются автоматически при сохранении, возвращении в приложение и восстановлении интернета. Ручные действия остаются для диагностики и восстановления. Перед восстановлением локальная копия сохраняется автоматически.</div><div class="service-actions"><button class="service-btn" data-service-action="service-home">← Мой сервис</button><button class="service-btn" data-service-action="data">Данные</button></div></section>'+
       '<section class="service-card"><div class="service-section-title"><h2>Состояние</h2><span id="service-sync-status" class="service-status '+(m.dirty?'today':'done')+'">'+(m.dirty?'Есть локальные изменения':'Локально сохранено')+'</span></div><div class="service-data-grid"><div class="service-data-box"><strong>Локально</strong><span>источник данных</span></div><div class="service-data-box"><strong>'+serviceEsc(device||'—')+'</strong><span>ID устройства</span></div><div class="service-data-box"><strong>'+serviceData.tasks.length+'</strong><span>задач</span></div><div class="service-data-box"><strong>'+serviceData.deadlines.length+'</strong><span>дедлайнов</span></div></div><p class="service-data-note">Последнее локальное изменение: '+serviceEsc(localTime)+' · последняя успешная синхронизация: '+serviceEsc(serverTime)+'.</p></section>'+
-      '<section class="service-card"><h2 style="margin:0 0 5px">Worker API</h2><p class="service-data-note">Адрес Cloudflare Worker. Для облачного обмена нужны маршруты <code>/api/health</code> и <code>/api/sync</code> с проверкой параметров авторизации текущей платформы.</p><div class="service-form-row"><input id="service-sync-endpoint" class="service-input" type="url" inputmode="url" placeholder="https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev" value="'+serviceEsc(endpoint)+'"></div><div class="service-actions"><button class="service-btn" data-service-action="save-sync-endpoint">Сохранить адрес</button><button class="service-btn" data-service-action="check-sync">Проверить связь</button><button class="service-btn primary" data-service-action="sync-now">Отправить в облако</button><button class="service-btn" data-service-action="pull-cloud">Получить из облака</button></div><p id="service-sync-feedback" class="service-data-note">'+(endpoint?(tg?'Авторизация платформы доступна':'Параметры авторизации платформы пока недоступны'):'Worker пока не настроен.')+'</p></section>'+
+      '<section class="service-card"><h2 style="margin:0 0 5px">Облачная синхронизация</h2><p class="service-data-note">Данные хранятся на этом устройстве и в облаке сервиса. Доступ к облаку подтверждается подписью Telegram или VK.</p><div class="service-actions"><button class="service-btn" data-service-action="check-sync">Проверить связь</button><button class="service-btn primary" data-service-action="sync-now">Отправить в облако</button><button class="service-btn" data-service-action="pull-cloud">Получить из облака</button></div><p id="service-sync-feedback" class="service-data-note">'+(endpoint?(tg?'Авторизация платформы доступна':'Параметры авторизации платформы пока недоступны'):'Worker пока не настроен.')+'</p></section>'+
       '<section class="service-card"><h2 style="margin:0 0 5px">Безопасность</h2><p class="service-data-note">Клиент не передаёт доверенный userId из localStorage. В Telegram Mini App сервер должен проверять <code>Telegram.WebApp.initData</code>; данные <code>initDataUnsafe</code> нельзя считать доверенными. До проверки сервером никакая облачная запись не считается авторизованной.</p></section>'+
       '<section class="service-card"><h2 style="margin:0 0 5px">Ручной пакет</h2><p class="service-data-note">Если backend недоступен, JSON-пакет по-прежнему можно сохранить как резервную копию.</p><div class="service-actions"><button class="service-btn" data-service-action="export-sync">Экспортировать пакет</button></div></section></div>';
   }
@@ -5009,11 +5022,6 @@ html.vk-light .kgeu-note-icon { color:#667085; }
       if(a==='analytics'){document.getElementById('app').innerHTML=serviceRenderAnalytics();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
       if(a==='data'){document.getElementById('app').innerHTML=serviceRenderData();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
       if(a==='sync'){document.getElementById('app').innerHTML=serviceRenderSync();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
-      if(a==='save-sync-endpoint'){
-        const input=document.getElementById('service-sync-endpoint');
-        serviceSetSyncEndpoint(input?input.value:'');
-        document.getElementById('app').innerHTML=serviceRenderSync();serviceBind();toast(serviceSyncEndpoint()?'Адрес Worker сохранён':'Адрес Worker очищен');return;
-      }
       if(a==='check-sync'){
         const feedback=document.getElementById('service-sync-feedback');if(feedback)feedback.textContent='Проверяю связь…';
         try{const data=await serviceCheckBackend();if(feedback)feedback.textContent='Worker отвечает: '+serviceEsc(data&&data.service?data.service:'OK')+' · '+serviceEsc(data&&data.version?data.version:'');toast('Связь с Worker работает');}
@@ -5117,7 +5125,11 @@ html.vk-light .kgeu-note-icon { color:#667085; }
         const file=document.getElementById('social-file').files[0];
         const rec={id:'s_'+Date.now(),date:document.getElementById('social-date').value||isoDate(new Date()),points:Math.floor(serviceNonNegativeNumber(document.getElementById('social-points').value,0)),title:document.getElementById('social-title').value.trim()||'Мероприятие',note:document.getElementById('social-note').value.trim(),fileName:file?file.name:'',fileData:''};
         if(!rec.points){toast('Укажи количество социальных баллов');return;}
-        const f=await serviceReadFile(file);rec.fileData=f.data;
+        const f=await serviceReadFile(file);
+        // The cloud accepts at most ~900 KB for all service data together. Keep the
+        // attachment only while the whole data set still fits, otherwise keep its name.
+        if(f.data&&!serviceFitsCloudBudget(f.data)){toast('Файл не поместится в облачную синхронизацию (лимит около 750 КБ на все данные сервиса) — сохраню только его название.');f.data='';}
+        rec.fileData=f.data;
         let attachmentSkipped=false;
         if(rec.fileData){
           const candidate=Object.assign({},serviceData,{hostel:Object.assign({},serviceData.hostel,{social:serviceData.hostel.social.concat([rec])})});
@@ -5521,6 +5533,12 @@ document.addEventListener("DOMContentLoaded", () => {
   const DEFAULT_SERVICE = { schemaVersion: 4, version: 4, tasks: [], deadlines: [], events: [], hostel: { work: [], social: [] } };
   let busy = false;
   let timer = null;
+  // VK signs launch parameters once; the server accepts them for one hour. After
+  // that every request fails until the Mini App is reopened, so polling stops.
+  let authExpired = false;
+  // /api/account/me is re-checked at most every 10 minutes during periodic polling.
+  const LINK_STATUS_TTL_MS = 10 * 60 * 1000;
+  let linkStatus = { linked: false, checkedAt: 0 };
   let snapshot = { serviceData: DEFAULT_SERVICE, personalData: { version: 1, notes: {} }, profileData: {} };
 
   function readMeta() {
@@ -5582,8 +5600,13 @@ document.addEventListener("DOMContentLoaded", () => {
         link_code_expired_or_invalid: 'Код неверный или срок его действия истёк. Создай новый код в Telegram.',
         link_code_invalid: 'Проверь код: нужно 8 символов.',
         link_requires_other_platform: 'Код должен быть создан в другой платформе — Telegram или VK.',
-        provider_already_linked: 'К этой учётной записи уже привязан другой аккаунт этой платформы.'
+        provider_already_linked: 'К этой учётной записи уже привязан другой аккаунт этой платформы.',
+        vk_auth_expired: 'Сессия VK устарела. Закрой и снова открой мини-приложение, чтобы продолжить синхронизацию.',
+        payload_too_large: 'Данные слишком большие для облака (обычно из-за крупных файлов в записях ЖБС). Удали или замени большие вложения — локально всё сохранено.',
+        rate_limited: 'Слишком много запросов. Синхронизация продолжится через минуту.',
+        server_error: 'Сервер временно недоступен. Изменения сохранены локально.'
       };
+      if (data && data.error === 'vk_auth_expired') authExpired = true;
       throw new Error(messages[data && data.error] || (data && data.error) || ('HTTP ' + response.status));
     }
     return data;
@@ -5893,10 +5916,18 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   async function syncNow(reason) {
     if (busy || navigator.onLine === false || document.visibilityState !== 'visible') return;
+    if (authExpired) {
+      setStatus('Сессия VK устарела. Закрой и снова открой мини-приложение, чтобы продолжить синхронизацию.');
+      return;
+    }
     busy = true;
     try {
-      const me = await request('/api/account/me', { method: 'GET' });
-      const linked = Array.isArray(me.linkedProviders) && me.linkedProviders.indexOf('telegram') >= 0 && me.linkedProviders.indexOf('vk') >= 0;
+      let linked = linkStatus.linked;
+      if (reason !== 'periodic' || Date.now() - linkStatus.checkedAt > LINK_STATUS_TTL_MS) {
+        const me = await request('/api/account/me', { method: 'GET' });
+        linked = Array.isArray(me.linkedProviders) && me.linkedProviders.indexOf('telegram') >= 0 && me.linkedProviders.indexOf('vk') >= 0;
+        linkStatus = { linked: linked, checkedAt: Date.now() };
+      }
       setLinkUiState(linked);
       if (!linked) {
         setStatus('VK пока не связан с Telegram. Создай код в Telegram и введи его здесь.');
@@ -5904,7 +5935,17 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       let meta = readMeta();
-      const remote = await request('/api/sync', { method: 'GET' });
+      // A clean, initialized device only needs to know whether the cloud moved on:
+      // the server answers "notModified" without the state document.
+      const canAskNotModified = meta.initialized && !meta.dirty && !meta.dirtyProfile && !meta.dirtyService
+        && !(meta.dirtyNotes && meta.dirtyNotes.length) && Number(meta.lastServerRevision || 0) > 0 && !!readCachedService();
+      const remote = await request('/api/sync' + (canAskNotModified ? '?knownRevision=' + Number(meta.lastServerRevision) : ''), { method: 'GET' });
+      if (remote && remote.notModified) {
+        const latest = readMeta();
+        if (Number(latest.localChangeVersion || 0) !== Number(meta.localChangeVersion || 0)) scheduleSync();
+        setStatus('Данные VK и Telegram синхронизированы.');
+        return;
+      }
       // Refresh metadata after the pull: edits made while the GET was in flight
       // must be included in the snapshot that is about to be pushed.
       meta = readMeta();
@@ -6396,9 +6437,13 @@ document.addEventListener("DOMContentLoaded", () => {
   bindControls();
   renderSharedServiceView();
   syncNow('startup');
+  // 30 s while visible; unchanged polls cost one small request.
   setInterval(function () {
     if (document.visibilityState === 'visible' && navigator.onLine !== false) syncNow('periodic');
-  }, 10000);
+  }, 30000);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') syncNow('visible');
+  });
   window.addEventListener('online', function () { syncNow('online'); });
 })();
 </script>
