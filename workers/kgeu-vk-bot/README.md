@@ -7,7 +7,7 @@ Canonical source for Cloudflare Worker `kgeu-vk-bot`: `workers/kgeu-vk-bot/worke
 - KV namespace: `KGEU_VK_USERS`
 - Secret: `VK_TOKEN` — community access token.
 - Secret: `CONFIRMATION_CODE` — the Callback API confirmation string.
-- Secret: `VK_CALLBACK_SECRET` — the "Секретный ключ" from the community's Callback API settings. Events without it are rejected with 403. While the secret is not configured the check is skipped (safe rollout). Events addressed to another community (`group_id` ≠ 241328142) are always rejected.
+- Callback API secret key: derived from `VK_TOKEN` (HMAC) and written into this Worker's own Callback API server by the bot (`groups.getCallbackServers` + `groups.editCallbackServer`) on the first cron tick after deploy; marker `callback-secret:registered:v1` in KV. Then events without the key get 403; a wrong key is always rejected. If VK refuses (community token without the «Управление» right), the bot keeps accepting events and logs `CALLBACK SECRET SETUP FAILED` — then set the key manually and store it as secret `VK_CALLBACK_SECRET`. Events of another community (`group_id` ≠ 241328142) are always rejected. If `VK_TOKEN` is rotated, delete the KV marker.
 
 ## Cron trigger
 

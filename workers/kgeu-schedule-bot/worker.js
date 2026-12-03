@@ -6,7 +6,8 @@
  *   KGEU_SCHEDULE  — KV namespace
  * Secrets:
  *   BOT_TOKEN       — Telegram Bot token
- *   WEBHOOK_SECRET  — secret_token passed to setWebhook; checked on every update
+ *   WEBHOOK_SECRET  — optional; by default the webhook secret is derived from BOT_TOKEN
+ *                     and registered with Telegram by the bot itself (see ensureWebhookSecret)
  *
  * Cron Triggers: каждые 5 минут (утреннее расписание, изменения) и каждую минуту (личные напоминания).
  */
@@ -1825,17 +1826,57 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
-// Telegram sends the `secret_token` given to setWebhook in this header. While the
-// WEBHOOK_SECRET secret is not configured yet the check is skipped, so deploying
-// this code before the secret cannot take the bot offline.
-function isTrustedWebhook(request, env) {
-  if (!env.WEBHOOK_SECRET) return true;
-  return constantTimeEqual(request.headers.get('X-Telegram-Bot-Api-Secret-Token'), env.WEBHOOK_SECRET);
+// Webhook authenticity. Telegram sends the `secret_token` given to setWebhook in
+// the X-Telegram-Bot-Api-Secret-Token header. The secret is WEBHOOK_SECRET when
+// configured, otherwise it is derived from BOT_TOKEN (HMAC), so no extra secret has
+// to be handled by people. The bot registers it itself (ensureWebhookSecret, run by
+// cron); until Telegram confirms, updates without the header are still accepted so
+// a deploy can never take the bot offline. A wrong header is always rejected.
+const WEBHOOK_REGISTERED_KEY = 'webhook-secret:registered:v1';
+let webhookRegisteredCache = { value: false, checkedAt: 0 };
+
+async function webhookSecret(env) {
+  if (env.WEBHOOK_SECRET) return String(env.WEBHOOK_SECRET);
+  if (!env.BOT_TOKEN) return '';
+  return bytesToHex(await hmacSha256(new TextEncoder().encode(String(env.BOT_TOKEN)), 'kgeu-webhook-secret-v1'));
+}
+
+async function webhookSecretRegistered(env) {
+  if (env.WEBHOOK_SECRET) return true;
+  const now = Date.now();
+  if (webhookRegisteredCache.value || now - webhookRegisteredCache.checkedAt < 60 * 1000) return webhookRegisteredCache.value;
+  let value = false;
+  try { value = (await env.KGEU_SCHEDULE.get(WEBHOOK_REGISTERED_KEY)) === '1'; } catch (_) { value = false; }
+  webhookRegisteredCache = { value, checkedAt: now };
+  return value;
+}
+
+async function isTrustedWebhook(request, env) {
+  const received = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
+  if (received != null) return constantTimeEqual(received, await webhookSecret(env));
+  return !(await webhookSecretRegistered(env));
+}
+
+async function ensureWebhookSecret(env) {
+  if (env.WEBHOOK_SECRET || !env.BOT_TOKEN) return;
+  if (await webhookSecretRegistered(env)) return;
+  const info = await tg(env, 'getWebhookInfo', {});
+  const url = info && info.ok && info.result && info.result.url;
+  if (!url) { console.error('webhook secret: no webhook URL registered, skipped'); return; }
+  const params = { url, secret_token: await webhookSecret(env) };
+  if (Array.isArray(info.result.allowed_updates)) params.allowed_updates = info.result.allowed_updates;
+  if (info.result.max_connections) params.max_connections = info.result.max_connections;
+  const result = await tg(env, 'setWebhook', params);
+  if (result && result.ok) {
+    await env.KGEU_SCHEDULE.put(WEBHOOK_REGISTERED_KEY, '1');
+    webhookRegisteredCache = { value: true, checkedAt: Date.now() };
+    console.log('webhook secret registered');
+  }
 }
 
 async function handleWebhook(request, env) {
   if (request.method !== 'POST') return new Response('KGEU Schedule Bot', { status: 200 });
-  if (!isTrustedWebhook(request, env)) return new Response('forbidden', { status: 401 });
+  if (!(await isTrustedWebhook(request, env))) return new Response('forbidden', { status: 401 });
 
   let update;
   try { update = await request.json(); }
@@ -1962,6 +2003,9 @@ export default {
       ctx.waitUntil(processPersonalReminders(env));
       return;
     }
-    ctx.waitUntil(runNotificationsJob(env));
+    ctx.waitUntil((async () => {
+      try { await ensureWebhookSecret(env); } catch (e) { console.error('webhook secret setup failed', e && e.message); }
+      await runNotificationsJob(env);
+    })());
   },
 };

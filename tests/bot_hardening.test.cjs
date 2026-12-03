@@ -247,3 +247,80 @@ test('VK 07:00 digest costs one KV write per group and is not repeated', async (
   await sandbox.runCron({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, moscow(7, 0));
   assert.equal(sent.length, 20);
 });
+
+// ── Self-registered webhook secrets (derived from the bot token) ──────────────
+
+function loadWithFetch(file, handler) {
+  const source = fs.readFileSync(file, 'utf8').replace('export default {', 'globalThis.__worker = {');
+  const calls = [];
+  const sandbox = {
+    console: { log() {}, error() {} },
+    crypto, TextEncoder, Response, Request, Headers, URL, URLSearchParams, Date, Intl,
+    fetch: async (url, options = {}) => { calls.push({ url: String(url), body: options.body }); return handler(String(url), options); }
+  };
+  vm.runInNewContext(source, sandbox, { filename: file });
+  return { sandbox, worker: sandbox.__worker, calls };
+}
+
+test('Telegram bot registers a token-derived webhook secret and then enforces it', async () => {
+  const bot = loadWithFetch('workers/kgeu-schedule-bot/worker.js', (url) => {
+    if (url.endsWith('/getWebhookInfo')) return new Response(JSON.stringify({ ok: true, result: { url: 'https://kgeu-schedule-bot.example.workers.dev/', allowed_updates: ['message', 'callback_query'] } }));
+    return new Response(JSON.stringify({ ok: true, result: true }));
+  });
+  const env = { BOT_TOKEN: '123:test-token', KGEU_SCHEDULE: makeKv() };
+  const secret = await bot.sandbox.webhookSecret(env);
+  assert.match(secret, /^[0-9a-f]{64}$/);
+  assert.ok(!secret.includes('test-token'));
+
+  assert.equal((await bot.worker.fetch(tgUpdate(), env)).status, 200, 'before registration: accepted without header');
+  assert.equal((await bot.worker.fetch(tgUpdate({ 'X-Telegram-Bot-Api-Secret-Token': 'forged' }), env)).status, 401);
+
+  await bot.sandbox.ensureWebhookSecret(env);
+  const setCall = bot.calls.find(c => c.url.endsWith('/setWebhook'));
+  const params = JSON.parse(setCall.body);
+  assert.equal(params.url, 'https://kgeu-schedule-bot.example.workers.dev/');
+  assert.equal(params.secret_token, secret);
+  assert.deepEqual(params.allowed_updates, ['message', 'callback_query']);
+  assert.equal(env.KGEU_SCHEDULE.values.get('webhook-secret:registered:v1'), '1');
+
+  assert.equal((await bot.worker.fetch(tgUpdate(), env)).status, 401, 'after registration: header required');
+  assert.equal((await bot.worker.fetch(tgUpdate({ 'X-Telegram-Bot-Api-Secret-Token': secret }), env)).status, 200);
+});
+
+test('VK bot writes a token-derived secret into its own Callback API server and then enforces it', async () => {
+  const bot = loadWithFetch('workers/kgeu-vk-bot/worker.js', (url) => {
+    if (url.includes('groups.getCallbackServers')) {
+      return new Response(JSON.stringify({ response: { count: 2, items: [
+        { id: 7, title: 'KGEU', url: 'https://kgeu-vk-bot.2vkv544dmd.workers.dev/', secret_key: '' },
+        { id: 8, title: 'Other', url: 'https://example.org/hook', secret_key: '' }
+      ] } }));
+    }
+    return new Response(JSON.stringify({ response: 1 }));
+  });
+  const env = { VK_TOKEN: 'vk1.test-token', CONFIRMATION_CODE: 'abc', KGEU_VK_USERS: makeKv() };
+  const secret = await bot.sandbox.callbackSecret(env);
+  assert.match(secret, /^[0-9a-f]{40}$/);
+  const event = (extra = {}) => vkEvent({ type: 'confirmation', group_id: 241328142, ...extra });
+
+  assert.equal((await bot.worker.fetch(event(), env, ctx)).status, 200);
+  assert.equal((await bot.worker.fetch(event({ secret: 'forged' }), env, ctx)).status, 403);
+
+  await bot.sandbox.ensureCallbackSecret(env);
+  const edits = bot.calls.filter(c => c.url.includes('groups.editCallbackServer'));
+  assert.equal(edits.length, 1, 'only this Worker\'s server is edited');
+  const body = new URLSearchParams(String(edits[0].body));
+  assert.equal(body.get('server_id'), '7');
+  assert.equal(body.get('url'), 'https://kgeu-vk-bot.2vkv544dmd.workers.dev/');
+  assert.equal(body.get('secret_key'), secret);
+
+  assert.equal((await bot.worker.fetch(event(), env, ctx)).status, 403, 'after registration: key required');
+  assert.equal((await bot.worker.fetch(event({ secret }), env, ctx)).status, 200);
+});
+
+test('a failed VK secret setup leaves the bot accepting events (no outage)', async () => {
+  const bot = loadWithFetch('workers/kgeu-vk-bot/worker.js', () =>
+    new Response(JSON.stringify({ error: { error_code: 15, error_msg: 'Access denied' } })));
+  const env = { VK_TOKEN: 'vk1.test-token', CONFIRMATION_CODE: 'abc', KGEU_VK_USERS: makeKv() };
+  await assert.rejects(bot.sandbox.ensureCallbackSecret(env));
+  assert.equal((await bot.worker.fetch(vkEvent({ type: 'confirmation', group_id: 241328142 }), env, ctx)).status, 200);
+});

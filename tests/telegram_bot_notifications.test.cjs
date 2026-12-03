@@ -20,7 +20,7 @@ test('personal reminders are isolated by Telegram account and capped', () => {
 test('personal reminders run on the one-minute cron without replacing the five-minute job', () => {
   assert.ok(worker.includes("controller.cron === '* * * * *'"));
   assert.ok(worker.includes('ctx.waitUntil(processPersonalReminders(env))'));
-  assert.ok(worker.includes('ctx.waitUntil(runNotificationsJob(env))'));
+  assert.ok(worker.includes('await runNotificationsJob(env);'));
 });
 
 test('daily timetable is sent at 07:00 Moscow time and deduplicated per group/day', () => {

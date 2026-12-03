@@ -30,48 +30,19 @@ npx wrangler deploy
 
 ## 3. Telegram-бот (`kgeu-schedule-bot`)
 
-1. Задеплоить `workers/kgeu-schedule-bot/worker.js` в существующий Worker, сохранив `BOT_TOKEN` и KV `KGEU_SCHEDULE`. Пока секрет не задан, бот принимает обновления как раньше.
-2. Придумать секрет (только латиница, цифры, `_` и `-`, до 256 символов):
-
-   ```bash
-   export WEBHOOK_SECRET=$(openssl rand -hex 32)
-   ```
-
-3. Узнать текущий адрес webhook (поле `url`), чтобы не поменять его случайно. `BOT_TOKEN` должен быть в переменной окружения терминала:
-
-   ```bash
-   curl -s "https://api.telegram.org/bot$BOT_TOKEN/getWebhookInfo"
-   ```
-
-4. Сообщить Telegram секрет, оставив тот же адрес (подставьте `url` из шага 3):
-
-   ```bash
-   curl -s "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" --data-urlencode "url=https://kgeu-schedule-bot.2vkv544dmd.workers.dev/webhook" --data-urlencode "secret_token=$WEBHOOK_SECRET"
-   ```
-
-5. Сохранить тот же секрет в Worker:
-
-   ```bash
-   echo "$WEBHOOK_SECRET" | npx wrangler secret put WEBHOOK_SECRET --name kgeu-schedule-bot
-   ```
-
-6. Cron Triggers в панели Worker: `*/5 * * * *` и `* * * * *`.
-7. Проверка: написать боту `/start`, открыть «Уведомления» — там два переключателя (07:00 и изменения). Создать личное напоминание в Mini App на ближайшие 2–3 минуты и дождаться сообщения.
+1. Задеплоить `workers/kgeu-schedule-bot/worker.js` (через Cloudflare API: обновляется только код, привязки `BOT_TOKEN` и `KGEU_SCHEDULE` сохраняются).
+2. Cron Triggers: `*/5 * * * *` и `* * * * *`.
+3. Секрет webhook задавать вручную не нужно: на первом 5-минутном запуске cron бот сам вызывает `setWebhook` с тем же адресом и секретом, вычисленным из своего токена, и с этого момента отклоняет поддельные обновления.
+4. Проверка: `/cron` отвечает 404; написать боту `/start`, открыть «Уведомления» — два переключателя.
 
 ## 4. VK-бот (`kgeu-vk-bot`)
 
-1. Задеплоить `workers/kgeu-vk-bot/worker.js`, сохранив `VK_TOKEN`, `CONFIRMATION_CODE` и KV `KGEU_VK_USERS`.
-2. В сообществе VK: «Управление» → «Работа с API» → «Callback API» → «Настройки сервера» → поле «Секретный ключ». Вписать случайную строку (например, результат `openssl rand -hex 32`) и сохранить.
-3. Сохранить ту же строку в Worker:
-
-   ```bash
-   npx wrangler secret put VK_CALLBACK_SECRET --name kgeu-vk-bot
-   ```
-
-4. Cron Trigger: `*/5 * * * *`.
-5. Проверка: написать сообществу «Начать», открыть «Уведомления».
+1. Задеплоить `workers/kgeu-vk-bot/worker.js` (только код; `VK_TOKEN`, `CONFIRMATION_CODE`, `KGEU_VK_USERS` сохраняются).
+2. Cron Trigger: `*/5 * * * *`.
+3. Секретный ключ Callback API бот записывает в настройки сообщества сам. Если у ключа сообщества нет права «Управление», в логах будет `CALLBACK SECRET SETUP FAILED`: тогда вписать ключ вручную в «Управление» → «Работа с API» → «Callback API» и сохранить его же как секрет Worker `VK_CALLBACK_SECRET`.
+4. Проверка: написать сообществу «Начать», открыть «Уведомления».
 
 ## Откат
 
 - Любой Worker откатывается в панели Cloudflare: «Deployments» → предыдущая версия. Данные D1 и KV не мигрировали, откат безопасен.
-- Если после шага 3.5 или 4.3 бот перестал отвечать — значит, секреты в Telegram/VK и в Worker не совпадают. Удалите секрет из Worker (`npx wrangler secret delete WEBHOOK_SECRET --name kgeu-schedule-bot` или `VK_CALLBACK_SECRET --name kgeu-vk-bot`) и повторите шаги заново.
+- Если бот перестал отвечать после включения секрета: удалить из KV ключ `webhook-secret:registered:v1` (Telegram) или `callback-secret:registered:v1` (VK) — бот снова принимает события без секрета — и откатить версию Worker.

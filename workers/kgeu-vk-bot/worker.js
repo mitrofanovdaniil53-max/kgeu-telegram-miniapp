@@ -2690,12 +2690,70 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
-function isTrustedCallback(update, env) {
+// Callback API authenticity. VK sends the server's "secret key" in every event.
+// The key is VK_CALLBACK_SECRET when configured, otherwise it is derived from
+// VK_TOKEN (HMAC), so nobody has to handle an extra secret. The bot writes it into
+// its own Callback API server settings (ensureCallbackSecret, run by cron); until
+// that succeeds, events without a key are still accepted so a deploy can never take
+// the bot offline. A wrong key and events of another community are always rejected.
+const CALLBACK_REGISTERED_KEY = "callback-secret:registered:v1";
+let callbackRegisteredCache = { value: false, checkedAt: 0 };
+
+async function callbackSecret(env) {
+  if (env.VK_CALLBACK_SECRET) return String(env.VK_CALLBACK_SECRET);
+  if (!env.VK_TOKEN) return "";
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(String(env.VK_TOKEN)),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("kgeu-vk-callback-secret-v1")));
+  // VK accepts up to 50 latin letters and digits.
+  return [...mac].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 40);
+}
+
+async function callbackSecretRegistered(env) {
+  if (env.VK_CALLBACK_SECRET) return true;
+  const now = Date.now();
+  if (callbackRegisteredCache.value || now - callbackRegisteredCache.checkedAt < 60 * 1000) return callbackRegisteredCache.value;
+  let value = false;
+  try { value = (await env.KGEU_VK_USERS.get(CALLBACK_REGISTERED_KEY)) === "1"; } catch (_) { value = false; }
+  callbackRegisteredCache = { value, checkedAt: now };
+  return value;
+}
+
+async function isTrustedCallback(update, env) {
   if (!update || typeof update !== "object") return false;
-  // Events from another community are never ours.
   if (update.group_id != null && Number(update.group_id) !== COMMUNITY_ID) return false;
-  if (!env.VK_CALLBACK_SECRET) return true;
-  return constantTimeEqual(update.secret, env.VK_CALLBACK_SECRET);
+  if (update.secret != null && update.secret !== "") {
+    return constantTimeEqual(update.secret, await callbackSecret(env));
+  }
+  return !(await callbackSecretRegistered(env));
+}
+
+async function ensureCallbackSecret(env) {
+  if (env.VK_CALLBACK_SECRET || !env.VK_TOKEN) return;
+  if (await callbackSecretRegistered(env)) return;
+  const secret = await callbackSecret(env);
+  const servers = await vkApi(env, "groups.getCallbackServers", { group_id: COMMUNITY_ID });
+  const ours = (servers && Array.isArray(servers.items) ? servers.items : [])
+    .filter((item) => /kgeu-vk-bot\.[a-z0-9-]+\.workers\.dev/i.test(String(item.url || "")));
+  if (!ours.length) {
+    console.error("callback secret: no Callback API server of this Worker found, skipped");
+    return;
+  }
+  for (const server of ours) {
+    if (server.secret_key === secret) continue;
+    await vkApi(env, "groups.editCallbackServer", {
+      group_id: COMMUNITY_ID,
+      server_id: server.id,
+      url: server.url,
+      title: server.title || "KGEU bot",
+      secret_key: secret,
+    });
+  }
+  await env.KGEU_VK_USERS.put(CALLBACK_REGISTERED_KEY, "1");
+  callbackRegisteredCache = { value: true, checkedAt: Date.now() };
+  console.log("callback secret registered");
 }
 
 export default {
@@ -2746,10 +2804,7 @@ export default {
       return new Response("bad json", { status: 400 });
     }
 
-    // VK sends the "secret key" configured in the community's Callback API settings
-    // with every event. While VK_CALLBACK_SECRET is not configured yet the check is
-    // skipped, so deploying this code before the secret cannot take the bot offline.
-    if (!isTrustedCallback(update, env)) {
+    if (!(await isTrustedCallback(update, env))) {
       return new Response("forbidden", { status: 403 });
     }
 
@@ -2797,7 +2852,10 @@ export default {
     ctx
   ) {
     ctx.waitUntil(
-      runCron(env).catch(
+      ensureCallbackSecret(env)
+        .catch((e) => console.error("CALLBACK SECRET SETUP FAILED:", e?.message || e))
+        .then(() => runCron(env))
+        .catch(
         (e) => {
           console.error(
             "CRON ERROR STACK:",

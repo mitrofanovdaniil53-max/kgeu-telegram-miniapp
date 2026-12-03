@@ -6,7 +6,7 @@ Canonical source for Cloudflare Worker `kgeu-schedule-bot`: `workers/kgeu-schedu
 
 - KV namespace: `KGEU_SCHEDULE`
 - Secret: `BOT_TOKEN`
-- Secret: `WEBHOOK_SECRET` — the `secret_token` given to Telegram `setWebhook`. Every update must carry it in `X-Telegram-Bot-Api-Secret-Token`; otherwise the Worker answers 401. While the secret is not configured the check is skipped (safe rollout), so configure it right after `setWebhook`.
+- Webhook secret: derived from `BOT_TOKEN` (HMAC) and registered with Telegram by the bot itself on the first 5-minute cron tick after deploy (`setWebhook` with the same URL and `secret_token`; marker `webhook-secret:registered:v1` in KV). After that every update must carry `X-Telegram-Bot-Api-Secret-Token`, otherwise 401. A wrong header is always rejected. Optional override: secret `WEBHOOK_SECRET` (then register it with `setWebhook` yourself). If `BOT_TOKEN` is ever rotated, delete the KV marker so the bot registers the new derived secret.
 
 ## Cron triggers
 
