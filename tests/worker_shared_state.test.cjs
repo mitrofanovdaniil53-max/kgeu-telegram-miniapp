@@ -139,6 +139,16 @@ function createLinkCodeDb() {
           return this;
         },
         async run() {
+          if (statement.startsWith('DELETE FROM account_link_codes WHERE expires_at < ?')) {
+            const before = Number(params[0]);
+            for (let i = codes.length - 1; i >= 0; i--) if (codes[i].expiresAt < before) codes.splice(i, 1);
+            return { meta: { changes: 0 } };
+          }
+          if (statement.startsWith('DELETE FROM account_link_attempts WHERE window_started_at < ?')) {
+            const before = Number(params[0]);
+            for (const [key, row] of attempts) if (row.windowStartedAt < before) attempts.delete(key);
+            return { meta: { changes: 0 } };
+          }
           if (statement.startsWith('UPDATE account_link_codes SET consumed_at = ? WHERE source_account_id = ?')) {
             let changes = 0;
             for (const row of codes) {
@@ -338,22 +348,24 @@ function createRevisionDb(initialEnvelope, initialRevision) {
           if (statement.startsWith('SELECT state_json FROM account_state')) {
             return stateJson == null ? null : { state_json: stateJson };
           }
-          if (statement.startsWith('SELECT revision FROM account_state')) {
-            return stateJson == null ? null : { revision };
-          }
           if (statement.startsWith('SELECT provider_user_id FROM account_identities')) return null;
-          throw new Error('Unexpected fake D1 first query: ' + statement);
-        },
-        async run() {
           if (statement.startsWith('INSERT INTO account_state') && statement.includes('SELECT ?, ?, ?, 1, ?')) {
+            assert.match(statement, /RETURNING revision$/);
             const expectedRevision = Number(params[4]);
             const canInsert = stateJson == null && expectedRevision === 0;
             const canUpdate = stateJson != null && revision === expectedRevision;
-            if (!canInsert && !canUpdate) return { meta: { changes: 0 } };
+            if (!canInsert && !canUpdate) return null;
             stateJson = String(params[1]);
             revision = canInsert ? 1 : revision + 1;
-            return { meta: { changes: 1 } };
+            const returned = revision;
+            // Simulate another device writing right after this write: the revision
+            // returned to the caller must still be the one produced by its own write.
+            if (db.concurrentWriteAfterNext) { db.concurrentWriteAfterNext = false; revision += 1; }
+            return { revision: returned };
           }
+          throw new Error('Unexpected fake D1 first query: ' + statement);
+        },
+        async run() {
           if (statement.startsWith('UPDATE accounts SET updated_at')) return { meta: { changes: 1 } };
           throw new Error('Unexpected fake D1 run query: ' + statement);
         }
@@ -419,4 +431,36 @@ test('saveAccountState allows a first write only when the expected revision is z
   assert.equal(result.revision, 1);
   assert.equal(DB.revision, 1);
   assert.equal(JSON.parse(DB.stateJson).serviceData.tasks[0].id, 'first-task');
+});
+
+test('saveAccountState returns the revision produced by its own write, not a later one', async () => {
+  const existing = {
+    envelopeVersion: 1,
+    serviceData: { schemaVersion: 4, tasks: [] },
+    personalData: { version: 1, notes: {} },
+    profileData: {}
+  };
+  const DB = createRevisionDb(existing, 3);
+  DB.concurrentWriteAfterNext = true;
+  const incoming = sandbox.normalizeIncoming({
+    serviceData: { schemaVersion: 4, tasks: [{ id: 'mine' }] },
+    personalData: { version: 1, notes: {} },
+    profileData: {},
+    expectedRevision: 3
+  });
+  const result = await sandbox.saveAccountState({ DB }, { provider: 'vk', userId: '42' }, 'tg:42', incoming);
+  assert.equal(result.revision, 4, 'the client must not adopt the revision of a write it has not seen');
+  assert.equal(DB.revision, 5);
+});
+
+test('creating a link code removes expired technical rows but keeps fresh ones', async () => {
+  const DB = createLinkCodeDb();
+  const now = Date.now();
+  DB.codes.push({ codeHash: 'old', sourceAccountId: 'tg:1', sourceProvider: 'telegram', expiresAt: now - 3 * 24 * 60 * 60 * 1000, consumedAt: null });
+  DB.codes.push({ codeHash: 'recent', sourceAccountId: 'tg:2', sourceProvider: 'telegram', expiresAt: now - 60 * 1000, consumedAt: null });
+  DB.attempts.set('vk:9', { windowStartedAt: now - 3 * 24 * 60 * 60 * 1000, attempts: 4 });
+  await sandbox.createAccountLinkCode({ DB }, { provider: 'telegram', userId: '123' }, 'tg:123');
+  assert.equal(DB.codes.some(row => row.codeHash === 'old'), false);
+  assert.equal(DB.codes.some(row => row.codeHash === 'recent'), true);
+  assert.equal(DB.attempts.has('vk:9'), false);
 });

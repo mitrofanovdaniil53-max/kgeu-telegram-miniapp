@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - "index.html"
-      - "apps/vk/index.html"
+      - "apps/vk/**"
       - "backend/**"
       - "workers/**"
       - "tests/**"
@@ -15,7 +15,7 @@ on:
     branches: ["main"]
     paths:
       - "index.html"
-      - "apps/vk/index.html"
+      - "apps/vk/**"
       - "backend/**"
       - "workers/**"
       - "tests/**"
@@ -68,29 +68,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Test additive D1 migration
-        run: python -m unittest discover -s tests -v
-      - name: Test shared account-state merge and revision behavior
-        run: node --test tests/worker_shared_state.test.cjs
-      - name: Test schedule proxy query validation
-        run: node --test tests/worker_schedule_proxy.test.cjs
-      - name: Test legacy shared-state field preservation
-        run: node --test tests/worker_legacy_field_preservation.test.cjs
-      - name: Test VK launch signature validation
-        run: node --test tests/worker_vk_launch_auth.test.cjs
-      - name: Test VK manual sync edit-race protection
-        run: node --test tests/vk_manual_sync_race.test.cjs
-      - name: Test Telegram auto-sync edit-race protection
-        run: node --test tests/telegram_auto_sync_race.test.cjs
-      - name: Test VK shared profile apply race protection
-        run: node --test tests/vk_profile_apply_race.test.cjs
-      - name: Test VK legacy service sync CAS and restore guards
-        run: node --test tests/vk_legacy_sync_race.test.cjs
-      - name: Test Telegram bot notifications and reminders
-        run: node --test tests/telegram_bot_notifications.test.cjs
-      - name: Test VK bot class reminder timing
-        run: node --test tests/vk_bot_reminder_window.test.cjs
-      - name: Test VK bot personal reminders API and delivery
-        run: node --test tests/vk_bot_personal_reminders.test.cjs
-      - name: Test VK light/dark mobile glass controls and group labels
-        run: node --test tests/vk_dark_theme_group_display.test.cjs
+      - name: Python tests (D1 migrations, schema, frontend regressions)
+        run: python -B -m unittest discover -s tests -v
+      # Every tests/*.cjs file runs automatically: a new test cannot be forgotten here.
+      - name: Node tests (Worker API, bots, sync races, frontend behaviour)
+        run: node --test tests/*.cjs

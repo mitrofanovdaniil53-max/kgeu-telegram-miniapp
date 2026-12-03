@@ -10,3 +10,29 @@ database_id = "e6fccc0d-11ff-43f0-be47-6f15159780dd"
 # Store the bot token as a Worker secret, not in source code:
 # npx wrangler secret put TELEGRAM_BOT_TOKEN
 # Cloudflare Worker backend
+
+# Rate limiting (Cloudflare Workers Rate Limiting API). The Worker fails open if a
+# binding is missing, so these can be removed without breaking the API.
+# Per Telegram/VK user, all authenticated endpoints: 60 requests per minute.
+[[ratelimits]]
+name = "RATE_LIMIT_USER"
+namespace_id = "4101"
+  [ratelimits.simple]
+  limit = 60
+  period = 60
+
+# Per user, "send report to Telegram": 3 documents per minute.
+[[ratelimits]]
+name = "RATE_LIMIT_REPORT"
+namespace_id = "4102"
+  [ratelimits.simple]
+  limit = 3
+  period = 60
+
+# Per IP, public timetable / group directory proxy: 120 requests per minute.
+[[ratelimits]]
+name = "RATE_LIMIT_PUBLIC"
+namespace_id = "4103"
+  [ratelimits.simple]
+  limit = 120
+  period = 60

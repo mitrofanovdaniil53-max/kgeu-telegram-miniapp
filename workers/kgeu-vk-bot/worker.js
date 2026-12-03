@@ -3,7 +3,7 @@ const COMMUNITY_ID = 241328142;
 const VK_API_VERSION = "5.199";
 
 const APP_URL =
-  "https://mitrofanovdaniil53-max.github.io/kgeu-schedule-vk/index.html";
+  "https://mitrofanovdaniil53-max.github.io/kgeu-telegram-miniapp/apps/vk/";
 
 const BACKEND_ME_URL =
   "https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev/api/account/me";
@@ -18,7 +18,6 @@ const YEAR = "2026-2027";
 const TZ = "Europe/Moscow";
 
 const DAILY_HOUR = 7;
-const REMINDER_MINUTES = 15;
 const CRON_MINUTES = 5;
 
 const USER_PREFIX = "user:";
@@ -507,14 +506,6 @@ function notificationKeyboard(user) {
       [
         textButton(
           `${mark(
-            user.reminderNotifications
-          )} За 15 минут`
-        ),
-      ],
-
-      [
-        textButton(
-          `${mark(
             user.changeNotifications
           )} Изменения / замены`
         ),
@@ -975,7 +966,21 @@ function normalizeLessons(
     );
 }
 
-async function fetchSchedule(
+// Per-invocation memo: one cron run asks for the same group/date only once, which
+// keeps the run under the Workers Free limit of 50 outbound requests.
+let scheduleMemo = new Map();
+
+async function fetchSchedule(groupId, date) {
+  const memoKey = String(groupId) + "|" + date;
+  if (!scheduleMemo.has(memoKey)) {
+    const pending = fetchScheduleUncached(groupId, date);
+    scheduleMemo.set(memoKey, pending);
+    pending.catch(() => scheduleMemo.delete(memoKey));
+  }
+  return scheduleMemo.get(memoKey);
+}
+
+async function fetchScheduleUncached(
   groupId,
   date
 ) {
@@ -997,7 +1002,7 @@ async function fetchSchedule(
       url.toString(),
       {
         cf: {
-          cacheTtl: 60,
+          cacheTtl: 300,
           cacheEverything: true,
         },
       }
@@ -1266,7 +1271,7 @@ async function sendHelp(
       "🔔 Уведомления — управление уведомлениями\n" +
       "📱 Открыть расписание — запустить Mini App\n\n" +
       "Ежедневное расписание отправляется в 07:00 по Москве. " +
-      "Также можно включить напоминание за 15 минут и уведомления об изменениях.",
+      "Также можно включить уведомления об изменениях в расписании.",
 
     mainKeyboard(user)
   );
@@ -1713,11 +1718,6 @@ async function toggleNotification(
       !user.dailyNotifications;
   }
 
-  if (type === "reminder") {
-    user.reminderNotifications =
-      !user.reminderNotifications;
-  }
-
   if (type === "change") {
     user.changeNotifications =
       !user.changeNotifications;
@@ -1725,7 +1725,6 @@ async function toggleNotification(
 
   user.notifications =
     user.dailyNotifications ||
-    user.reminderNotifications ||
     user.changeNotifications;
 
   await saveUser(
@@ -1743,17 +1742,6 @@ async function toggleNotification(
   );
 }
 
-function notificationKey(
-  userId,
-  type,
-  suffix
-) {
-  return (
-    `sent:${type}:` +
-    `${userId}:` +
-    `${suffix}`
-  );
-}
 
 
 /* =========================================================
@@ -1819,22 +1807,13 @@ async function sendDailyNotifications(
       continue;
     }
 
+    // KV writes are limited to 1 000 per day for the whole account, so delivery is
+    // recorded once per group and day, not once per user. The digest runs on a single
+    // cron tick, so a per-group marker is enough to avoid duplicates.
+    const groupDailyKey = `daily-sent:${groupId}:${date}`;
+    if (await env.KGEU_VK_USERS.get(groupDailyKey)) continue;
+
     for (const user of groupUsers) {
-      const key =
-        notificationKey(
-          user.vkId,
-          "daily",
-          date
-        );
-
-      if (
-        await env.KGEU_VK_USERS.get(
-          key
-        )
-      ) {
-        continue;
-      }
-
       const text =
         formatScheduleText(
           user.groupName ||
@@ -1852,201 +1831,17 @@ async function sendDailyNotifications(
 
           mainKeyboard(user)
         );
-
-        await env.KGEU_VK_USERS.put(
-          key,
-          "1",
-          {
-            expirationTtl:
-              3 * 24 * 60 * 60,
-          }
-        );
       } catch (e) {
         console.error(
           "DAILY SEND ERROR",
-          user.vkId,
-          e?.stack || e
+          e?.message || e
         );
       }
     }
+
+    await env.KGEU_VK_USERS.put(groupDailyKey, "1", { expirationTtl: 2 * 24 * 60 * 60 });
   }
 }
-
-
-/* =========================================================
-   REMINDERS
-========================================================= */
-
-function isReminderDue(diff) {
-  // The cron runs every five minutes. Include the full polling interval so
-  // every lesson start minute is covered; the KV key below prevents duplicates.
-  const earliestMinutes = Math.max(1, REMINDER_MINUTES - CRON_MINUTES);
-  return Number.isFinite(diff)
-    && diff >= earliestMinutes
-    && diff <= REMINDER_MINUTES;
-}
-
-async function sendReminders(
-  env,
-  now = new Date(),
-  users = null
-) {
-  const parts =
-    moscowParts(now);
-
-  const today =
-    isoDateInMoscow(now);
-
-  const currentMinutes =
-    parts.hour * 60 +
-    parts.minute;
-
-  users = users || await listUsers(env);
-
-  const byGroup =
-    new Map();
-
-  for (const user of users) {
-    if (
-      !user.groupId ||
-      !user.reminderNotifications ||
-      user.notifications === false
-    ) {
-      continue;
-    }
-
-    const key =
-      String(user.groupId);
-
-    if (!byGroup.has(key)) {
-      byGroup.set(
-        key,
-        []
-      );
-    }
-
-    byGroup
-      .get(key)
-      .push(user);
-  }
-
-  for (
-    const [groupId, groupUsers]
-    of byGroup
-  ) {
-    let lessons;
-
-    try {
-      lessons =
-        await fetchSchedule(
-          Number(groupId),
-          today
-        );
-    } catch (e) {
-      console.error(
-        "REMINDER SCHEDULE ERROR",
-        groupId,
-        e?.stack || e
-      );
-
-      continue;
-    }
-
-    for (const lesson of lessons) {
-      const start =
-        timeToMinutes(
-          lessonStart(lesson)
-        );
-
-      if (start == null) {
-        continue;
-      }
-
-      const diff =
-        start -
-        currentMinutes;
-
-      if (!isReminderDue(diff)) {
-        continue;
-      }
-
-      const code =
-        lessonCode(lesson);
-
-      for (const user of groupUsers) {
-        const key =
-          notificationKey(
-            user.vkId,
-            "reminder",
-            `${today}:${code}`
-          );
-
-        if (
-          await env.KGEU_VK_USERS.get(
-            key
-          )
-        ) {
-          continue;
-        }
-
-        try {
-          await sendMessage(
-            env,
-            user.vkId,
-
-            `⏰ Через ${REMINDER_MINUTES} минут занятие\n\n` +
-              `${lessonSubject(lesson)}\n` +
-              `${lessonStart(lesson)}` +
-              `${
-                lessonEnd(lesson)
-                  ? "–" +
-                    lessonEnd(
-                      lesson
-                    )
-                  : ""
-              }` +
-              `${
-                lessonRoom(lesson)
-                  ? "\n📍 " +
-                    lessonRoom(
-                      lesson
-                    )
-                  : ""
-              }` +
-              `${
-                lessonTeacher(
-                  lesson
-                )
-                  ? "\n👨‍🏫 " +
-                    lessonTeacher(
-                      lesson
-                    )
-                  : ""
-              }`,
-
-            mainKeyboard(user)
-          );
-
-          await env.KGEU_VK_USERS.put(
-            key,
-            "1",
-            {
-              expirationTtl:
-                24 * 60 * 60,
-            }
-          );
-        } catch (e) {
-          console.error(
-            "REMINDER SEND ERROR",
-            user.vkId,
-            e?.stack || e
-          );
-        }
-      }
-    }
-  }
-}
-
 
 
 /* =========================================================
@@ -2184,6 +1979,7 @@ async function handlePersonalReminders(request, env) {
       JSON.stringify(reminder),
       { expirationTtl: 366 * 24 * 60 * 60 }
     );
+    await notePersonalReminderFireAt(env, fireAt);
     return personalReminderJson(request, { ok: true, reminder }, 201);
   }
 
@@ -2199,7 +1995,31 @@ async function handlePersonalReminders(request, env) {
   return personalReminderJson(request, { ok: true, deleted: true });
 }
 
-async function processPersonalReminders(env, now = Date.now()) {
+const PERSONAL_NEXT_KEY = "personal-reminders:next";
+const PERSONAL_SAFETY_SCAN_MINUTES = 30;
+
+async function readPersonalNextFire(env) {
+  const raw = await env.KGEU_VK_USERS.get(PERSONAL_NEXT_KEY);
+  if (raw === null) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+async function notePersonalReminderFireAt(env, fireAt) {
+  const current = await readPersonalNextFire(env);
+  if (current === null || fireAt < current) {
+    await env.KGEU_VK_USERS.put(PERSONAL_NEXT_KEY, String(fireAt));
+  }
+}
+
+async function processPersonalReminders(env, now = Date.now(), { force = false } = {}) {
+  if (!force) {
+    const minute = new Date(now).getUTCMinutes();
+    const nextFire = await readPersonalNextFire(env);
+    const safetyScan = minute % PERSONAL_SAFETY_SCAN_MINUTES < CRON_MINUTES;
+    if (!safetyScan && nextFire !== null && nextFire > now) return;
+  }
+  let earliest = Infinity;
   let cursor;
   do {
     const page = await env.KGEU_VK_USERS.list({
@@ -2220,7 +2040,7 @@ async function processPersonalReminders(env, now = Date.now()) {
         continue;
       }
       const fireAt = Number(reminder.fireAt);
-      if (fireAt > now) continue;
+      if (fireAt > now) { earliest = Math.min(earliest, fireAt); continue; }
       if (fireAt < now - 10 * 60 * 1000) {
         await env.KGEU_VK_USERS.delete(item.name);
         continue;
@@ -2239,11 +2059,16 @@ async function processPersonalReminders(env, now = Date.now()) {
         await sendMessage(env, Number(reminder.vkId), fullMessage);
         await env.KGEU_VK_USERS.delete(item.name);
       } catch (error) {
-        console.error("PERSONAL REMINDER SEND ERROR", reminder.vkId, error?.stack || error);
+        earliest = Math.min(earliest, now + 60 * 1000);
+        console.error("PERSONAL REMINDER SEND ERROR", error?.message || error);
       }
     }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+  // "No reminders" is stored as a far-future marker so idle ticks cost one read.
+  const marker = String(Number.isFinite(earliest) ? earliest : 8640000000000000);
+  const previous = await env.KGEU_VK_USERS.get(PERSONAL_NEXT_KEY);
+  if (previous !== marker) await env.KGEU_VK_USERS.put(PERSONAL_NEXT_KEY, marker);
 }
 
 /* =========================================================
@@ -2350,22 +2175,9 @@ async function sendChangeNotifications(
       }
     );
 
+    // The snapshot above is updated before sending, so each change is announced once
+    // per group without per-user KV markers (KV writes are the scarcest Free quota).
     for (const user of groupUsers) {
-      const key =
-        notificationKey(
-          user.vkId,
-          "change",
-          date
-        );
-
-      if (
-        await env.KGEU_VK_USERS.get(
-          key
-        )
-      ) {
-        continue;
-      }
-
       try {
         await sendMessage(
           env,
@@ -2379,20 +2191,10 @@ async function sendChangeNotifications(
 
           mainKeyboard(user)
         );
-
-        await env.KGEU_VK_USERS.put(
-          key,
-          "1",
-          {
-            expirationTtl:
-              24 * 60 * 60,
-          }
-        );
       } catch (e) {
         console.error(
           "CHANGE SEND ERROR",
-          user.vkId,
-          e?.stack || e
+          e?.message || e
         );
       }
     }
@@ -2447,7 +2249,6 @@ async function listUsers(env) {
       } catch (e) {
         console.error(
           "LIST USER PARSE ERROR",
-          item.name,
           e?.stack || e
         );
       }
@@ -2468,54 +2269,43 @@ async function listUsers(env) {
    CRON
 ========================================================= */
 
-async function runCron(env) {
-  const now =
-    new Date();
+// Cloudflare Free budget: KV limits (1 000 list / 1 000 writes / 100 000 reads per
+// day) are shared by the whole account, both bots included. The user directory is
+// read only when there is work to do: the 07:00 digest and a schedule-change check
+// every 30 minutes during the day. Lesson reminders 15 minutes before class were
+// retired because they required a full user scan every 5 minutes.
+const CHANGE_CHECK_EVERY_MINUTES = 30;
+const CHANGE_CHECK_FIRST_HOUR = 6;
+const CHANGE_CHECK_LAST_HOUR = 22;
 
-  const parts =
-    moscowParts(now);
+function notificationPlan(parts) {
+  const daily = parts.hour === DAILY_HOUR && parts.minute < CRON_MINUTES;
+  const changes = parts.hour >= CHANGE_CHECK_FIRST_HOUR &&
+    parts.hour <= CHANGE_CHECK_LAST_HOUR &&
+    parts.minute % CHANGE_CHECK_EVERY_MINUTES < CRON_MINUTES;
+  return { daily, changes };
+}
 
-  console.log(
-    "CRON RUN:",
-    JSON.stringify(parts)
-  );
+async function runCron(env, now = new Date()) {
+  scheduleMemo = new Map();
+  const parts = moscowParts(now);
+  const plan = notificationPlan(parts);
 
-  // Read the user directory once per cron tick, not once per notification job.
-  let users;
-  try {
-    users = await listUsers(env);
-  } catch (e) {
-    console.error("CRON USER LOAD FAILED; notification jobs skipped:", e?.stack || e);
-    return;
+  if (plan.daily || plan.changes) {
+    let users;
+    try {
+      users = await listUsers(env);
+    } catch (e) {
+      console.error("CRON USER LOAD FAILED; notification jobs skipped:", e?.message || e);
+      users = null;
+    }
+    if (users) {
+      if (plan.daily) await sendDailyNotifications(env, now, users);
+      if (plan.changes) await sendChangeNotifications(env, now, users);
+    }
   }
 
-  if (
-    parts.hour === DAILY_HOUR &&
-    parts.minute < CRON_MINUTES
-  ) {
-    await sendDailyNotifications(
-      env,
-      now,
-      users
-    );
-  }
-
-  await sendReminders(
-    env,
-    now,
-    users
-  );
-
-  await sendChangeNotifications(
-    env,
-    now,
-    users
-  );
-
-  await processPersonalReminders(
-    env,
-    now.getTime()
-  );
+  await processPersonalReminders(env, now.getTime());
 }
 
 
@@ -2554,22 +2344,10 @@ async function handleMessageNew(
     !msg.from_id
   ) {
     throw new Error(
-      "message_new object has no from_id: " +
-        JSON.stringify(msg)
+      "message_new object has no from_id"
     );
   }
 
-  console.log(
-    "HANDLE MESSAGE:",
-    JSON.stringify({
-      from_id:
-        msg.from_id,
-      peer_id:
-        msg.peer_id,
-      text:
-        msg.text,
-    })
-  );
 
   const user =
     await ensureUser(
@@ -2741,11 +2519,13 @@ async function handleMessageNew(
       "⬜ За 15 минут"
     )
   ) {
-    await toggleNotification(
+    // Lesson reminders were retired; an old keyboard may still send this text.
+    await sendMessage(
       env,
       peerId,
-      user,
-      "reminder"
+      "Напоминания за 15 минут до пары больше не отправляются: " +
+        "утреннее расписание в 07:00 и уведомления об изменениях продолжают работать.",
+      notificationKeyboard(user)
     );
 
     return;
@@ -2901,6 +2681,23 @@ async function handleMessageNew(
    CALLBACK API
 ========================================================= */
 
+function constantTimeEqual(a, b) {
+  const left = String(a || "");
+  const right = String(b || "");
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  return diff === 0;
+}
+
+function isTrustedCallback(update, env) {
+  if (!update || typeof update !== "object") return false;
+  // Events from another community are never ours.
+  if (update.group_id != null && Number(update.group_id) !== COMMUNITY_ID) return false;
+  if (!env.VK_CALLBACK_SECRET) return true;
+  return constantTimeEqual(update.secret, env.VK_CALLBACK_SECRET);
+}
+
 export default {
   async fetch(
     request,
@@ -2943,103 +2740,33 @@ export default {
     }
 
     let update;
-
     try {
-      update =
-        await request.json();
+      update = await request.json();
     } catch (e) {
-      console.error(
-        "CALLBACK JSON ERROR:",
-        e?.stack || e
-      );
-
-      return new Response(
-        "bad json",
-        {
-          status: 400,
-        }
-      );
+      return new Response("bad json", { status: 400 });
     }
 
-    /*
-     * Логируем тип события.
-     * Не логируем VK_TOKEN.
-     */
-    console.log(
-      "VK CALLBACK EVENT:",
-      update?.type
-    );
-
-    /*
-     * CONFIRMATION
-     *
-     * В VK Callback API должен быть:
-     * 907c494e
-     */
-    if (
-      update?.type ===
-      "confirmation"
-    ) {
-      console.log(
-        "VK CALLBACK CONFIRMATION"
-      );
-
-      return new Response(
-        env.CONFIRMATION_CODE ||
-          "907c494e",
-        {
-          status: 200,
-        }
-      );
+    // VK sends the "secret key" configured in the community's Callback API settings
+    // with every event. While VK_CALLBACK_SECRET is not configured yet the check is
+    // skipped, so deploying this code before the secret cannot take the bot offline.
+    if (!isTrustedCallback(update, env)) {
+      return new Response("forbidden", { status: 403 });
     }
 
-    /*
-     * MESSAGE_NEW
-     *
-     * КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ:
-     *
-     * сообщение может находиться:
-     *
-     * update.object.message
-     *
-     * либо в другой вложенной структуре.
-     */
-    if (
-      update?.type ===
-      "message_new"
-    ) {
-      console.log(
-        "MESSAGE_NEW PAYLOAD KEYS:",
-        Object.keys(
-          update?.object || {}
-        )
-      );
+    // Only the event type is logged: message texts and user IDs are personal data.
+    console.log("VK CALLBACK EVENT:", update?.type);
 
-      const msg =
-        extractMessage(
-          update
-        );
+    if (update?.type === "confirmation") {
+      return new Response(env.CONFIRMATION_CODE || "907c494e", { status: 200 });
+    }
 
-      console.log(
-        "MESSAGE_NEW RECEIVED:",
-        JSON.stringify(msg)
-      );
+    if (update?.type === "message_new") {
+      const msg = extractMessage(update);
 
-      /*
-       * VK должен получить 200 OK максимально быстро.
-       *
-       * Саму обработку сообщения
-       * выполняем через waitUntil().
-       */
+      // VK must receive 200 OK quickly; the message is handled in waitUntil().
       ctx.waitUntil(
-        handleMessageNew(
-          env,
-          msg
-        ).catch(async (e) => {
-          console.error(
-            "MESSAGE_NEW ERROR STACK:",
-            e?.stack || e
-          );
+        handleMessageNew(env, msg).catch(async (e) => {
+          console.error("MESSAGE_NEW ERROR:", e?.message || e);
           const peerId = msg?.peer_id || msg?.from_id;
           if (peerId) {
             try {
@@ -3049,29 +2776,16 @@ export default {
                 "Сервис временно перегружен. Данные группы не изменены. Попробуй ещё раз немного позже."
               );
             } catch (sendError) {
-              console.error("VK STORAGE OUTAGE NOTICE FAILED:", sendError?.stack || sendError);
+              console.error("VK STORAGE OUTAGE NOTICE FAILED:", sendError?.message || sendError);
             }
           }
         })
       );
-
-      return new Response(
-        "ok",
-        {
-          status: 200,
-        }
-      );
+      return new Response("ok", { status: 200 });
     }
 
-    /*
-     * Другие события просто подтверждаем.
-     */
-    return new Response(
-      "ok",
-      {
-        status: 200,
-      }
-    );
+    // Other events are acknowledged.
+    return new Response("ok", { status: 200 });
   },
 
   /*

@@ -90,7 +90,8 @@ class SyncRevisionCasTests(unittest.TestCase):
         self.assertIn("WHERE account_state.revision = ?", WORKER_SOURCE)
         self.assertIn("WHERE ? = 0 OR EXISTS", WORKER_SOURCE)
         self.assertIn("throw new Error('sync_revision_conflict')", WORKER_SOURCE)
-        self.assertIn("|| code === 'sync_revision_conflict' ? 409", WORKER_SOURCE)
+        self.assertIn("sync_revision_conflict: 409,", WORKER_SOURCE)
+        self.assertIn("RETURNING revision", WORKER_SOURCE)
         save_start = WORKER_SOURCE.index("async function saveAccountState")
         save_end = WORKER_SOURCE.index("async function hashLinkCode", save_start)
         save_function = WORKER_SOURCE[save_start:save_end]
@@ -99,8 +100,28 @@ class SyncRevisionCasTests(unittest.TestCase):
 
     def test_legacy_callers_can_omit_expected_revision(self):
         self.assertIn("if (incoming.hasExpectedRevision)", WORKER_SOURCE)
-        self.assertIn("// Legacy clients and the account-link merge path may still use unconditional writes.", WORKER_SOURCE)
+        self.assertIn("// Legacy clients that predate revisions still use unconditional writes.", WORKER_SOURCE)
 
+
+    def test_worker_cas_sql_returns_its_own_revision_on_real_sqlite(self):
+        import re
+        import sqlite3
+        cas = re.search(
+            r"written = await env\.DB\.prepare\(\n\s*`(INSERT INTO account_state[\s\S]*?RETURNING revision)`",
+            WORKER_SOURCE,
+        ).group(1)
+        db = sqlite3.connect(":memory:")
+        db.executescript((Path(__file__).resolve().parents[1] / "backend" / "schema.sql").read_text(encoding="utf-8"))
+        db.execute("INSERT INTO accounts VALUES ('tg:1', 1, 1)")
+
+        def write(expected, body):
+            return db.execute(cas, ("tg:1", body, 4, 5, expected, "tg:1", expected, expected)).fetchone()
+
+        self.assertEqual(write(0, "first"), (1,))
+        self.assertIsNone(write(0, "stale bootstrap"))
+        self.assertEqual(write(1, "second"), (2,))
+        self.assertIsNone(write(1, "stale update"))
+        self.assertEqual(db.execute("SELECT state_json FROM account_state").fetchone()[0], "second")
 
 if __name__ == "__main__":
     unittest.main()

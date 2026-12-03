@@ -23,10 +23,10 @@ test('personal reminders run on the one-minute cron without replacing the five-m
   assert.ok(worker.includes('ctx.waitUntil(runNotificationsJob(env))'));
 });
 
-test('daily timetable is sent at 07:00 Moscow time and deduplicated per user/day', () => {
+test('daily timetable is sent at 07:00 Moscow time and deduplicated per group/day', () => {
   assert.ok(worker.includes('const DAILY_HOUR = 7'));
   assert.ok(worker.includes('parts.hour === DAILY_HOUR'));
-  assert.ok(worker.includes("notifKey(user.telegramId, dateStr, 'daily')"));
+  assert.ok(worker.includes('`daily-sent:${groupId}:${dateStr}`'));
   assert.ok(worker.includes('sendDailyNotifications(env, users, todayStr)'));
 });
 

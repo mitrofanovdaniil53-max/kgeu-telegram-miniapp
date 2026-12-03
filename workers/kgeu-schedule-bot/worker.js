@@ -5,16 +5,16 @@
  * Bindings:
  *   KGEU_SCHEDULE  — KV namespace
  * Secrets:
- *   BOT_TOKEN      — Telegram Bot token
+ *   BOT_TOKEN       — Telegram Bot token
+ *   WEBHOOK_SECRET  — secret_token passed to setWebhook; checked on every update
  *
- * Cron Trigger: каждые 5 минут
+ * Cron Triggers: каждые 5 минут (утреннее расписание, изменения) и каждую минуту (личные напоминания).
  */
 
 const API_RASP = 'https://kabinet.kgeu.ru/api/Rasp';
 const API_GROUPS = 'https://kabinet.kgeu.ru/api/raspGrouplist?year=2026-2027';
 const MINI_APP_URL = 'https://mitrofanovdaniil53-max.github.io/kgeu-telegram-miniapp/';
 const YEAR = '2026-2027';
-const REMINDER_MINUTES = 15;
 const DAILY_HOUR = 7;
 const MINI_APP_ORIGIN = 'https://mitrofanovdaniil53-max.github.io';
 const TZ = 'Europe/Moscow';
@@ -59,10 +59,6 @@ function moscowDateStr(date = new Date()) {
   return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
 }
 
-function moscowMinutes(date = new Date()) {
-  const p = moscowParts(date);
-  return p.hour * 60 + p.minute;
-}
 
 function addDaysMoscow(dateStr, days) {
   const [y, m, d] = dateStr.split('-').map(Number);
@@ -168,9 +164,6 @@ function userKey(telegramId) {
   return `user:${telegramId}`;
 }
 
-function notifKey(telegramId, lessonCode, type) {
-  return `notification:${telegramId}:${lessonCode}:${type}`;
-}
 
 function replacementKey(telegramId, lessonCode) {
   return `replacement:${telegramId}:${lessonCode}`;
@@ -190,14 +183,14 @@ async function getUser(env, telegramId) {
     const user = JSON.parse(raw);
 
     if (!user || !user.telegramId) {
-      console.error('Invalid user data in KV:', key, raw);
+      console.error('Invalid user profile record in KV');
       return null;
     }
 
     return user;
 
   } catch (e) {
-    console.error('getUser error:', key, e);
+    console.error('getUser error:', e && e.message);
     throw new Error('KGEU_STORAGE_UNAVAILABLE: user profile read failed');
   }
 }
@@ -213,7 +206,7 @@ async function saveUser(env, user) {
     groupId: user.groupId != null ? Number(user.groupId) : null,
     groupName: user.groupName || null, course: user.course != null ? user.course : null,
     faculty: user.faculty || null, facultyId: user.facultyId != null ? user.facultyId : null,
-    notifications: daily || reminder || change,
+    notifications: daily || change,
     dailyNotifications: daily, reminderNotifications: reminder, changeNotifications: change,
     createdAt: user.createdAt || Date.now()
   };
@@ -274,6 +267,8 @@ async function listUsers(env) {
     });
 
     for (const key of page.keys) {
+      // Skip legacy `user:<id>:group` / `user:<id>:notify` keys: they are not profiles.
+      if (key.name.split(':').length !== 2) continue;
       const raw = await env.KGEU_SCHEDULE.get(key.name);
 
       if (!raw) {
@@ -389,13 +384,27 @@ function groupsFor(groups, faculty, course) {
 
 // ──────────────────── Schedule API ────────────────────
 
+// Per-invocation memo: one cron run asks for the same group/date only once, which
+// keeps the run under the Workers Free limit of 50 outbound requests.
+let scheduleMemo = new Map();
+
 async function fetchSchedule(groupId, sdate) {
+  const memoKey = groupId + '|' + sdate;
+  if (!scheduleMemo.has(memoKey)) {
+    const pending = fetchScheduleUncached(groupId, sdate);
+    scheduleMemo.set(memoKey, pending);
+    pending.catch(() => scheduleMemo.delete(memoKey));
+  }
+  return scheduleMemo.get(memoKey);
+}
+
+async function fetchScheduleUncached(groupId, sdate) {
   const url =
     `${API_RASP}` +
     `?idGroup=${encodeURIComponent(groupId)}` +
     `&sdate=${encodeURIComponent(sdate)}`;
 
-  const res = await fetch(url);
+  const res = await fetch(url, { cf: { cacheTtl: 300, cacheEverything: true } });
 
   if (!res.ok) {
     throw new Error(
@@ -509,7 +518,6 @@ function notifyKeyboard(user) {
   const mark = value => value ? '✅' : '⬜';
   return { inline_keyboard: [
     [{ text: mark(user.dailyNotifications !== false) + ' Расписание в 07:00', callback_data: 'notify:daily' }],
-    [{ text: mark(user.reminderNotifications !== false) + ' За 15 минут до пары', callback_data: 'notify:reminder' }],
     [{ text: mark(user.changeNotifications !== false) + ' Изменения расписания', callback_data: 'notify:change' }],
     [{ text: 'Включить всё', callback_data: 'notify:on' }, { text: 'Выключить всё', callback_data: 'notify:off' }],
     [{ text: '« Назад', callback_data: 'menu:home' }]
@@ -644,7 +652,6 @@ function welcomeText(user) {
 function notifyStatusText(user) {
   return '🔔 <b>Уведомления</b>\n\n' +
     '🌅 Расписание в 07:00: <b>' + (user.dailyNotifications !== false ? 'включено' : 'выключено') + '</b>\n' +
-    '⏰ Напоминание за 15 минут: <b>' + (user.reminderNotifications !== false ? 'включено' : 'выключено') + '</b>\n' +
     '🔄 Изменения расписания: <b>' + (user.changeNotifications !== false ? 'включено' : 'выключено') + '</b>\n\n' +
     'Часовой пояс: ' + TZ;
 }
@@ -864,73 +871,6 @@ async function validateTelegramInitData(
   }
 
   return tgUser;
-}
-
-async function handleMiniAppMe(
-  request,
-  env
-) {
-  const initData =
-    request.headers.get(
-      'X-Telegram-Init-Data'
-    ) || '';
-
-  const tgUser =
-    await validateTelegramInitData(
-      initData,
-      env.BOT_TOKEN
-    );
-
-  if (!tgUser) {
-    return new Response(
-      JSON.stringify({
-        ok: false,
-        error:
-          'invalid_init_data'
-      }),
-      {
-        status: 401,
-        headers: {
-          'Content-Type':
-            'application/json',
-          'Cache-Control':
-            'no-store'
-        }
-      }
-    );
-  }
-
-  const user =
-    await getUser(
-      env,
-      tgUser.id
-    );
-
-  return new Response(
-    JSON.stringify({
-      ok: true,
-      telegramId: tgUser.id,
-      groupId:
-        user &&
-        user.groupId
-          ? user.groupId
-          : null,
-      groupName:
-        user &&
-        user.groupName
-          ? user.groupName
-          : null,
-    }),
-    {
-      status: 200,
-      headers: {
-        'Content-Type':
-          'application/json',
-        'Cache-Control':
-          'no-store'
-      }
-    }
-  );
 }
 
 // ──────────────────── Command / callback handlers ────────────────────
@@ -1310,9 +1250,10 @@ if (
 
 if (data === 'notify:daily' || data === 'notify:reminder' || data === 'notify:change') {
     if (data === 'notify:daily') user.dailyNotifications = user.dailyNotifications === false;
-    if (data === 'notify:reminder') user.reminderNotifications = user.reminderNotifications === false;
+    // 'notify:reminder' can still arrive from old keyboards: lesson reminders were
+    // retired, so it only re-renders the current settings.
     if (data === 'notify:change') user.changeNotifications = user.changeNotifications === false;
-    user.notifications = user.dailyNotifications || user.reminderNotifications || user.changeNotifications;
+    user.notifications = user.dailyNotifications !== false || user.changeNotifications !== false;
     await saveUser(env, user);
     await editMessage(env, chatId, messageId, notifyStatusText(user), { reply_markup: notifyKeyboard(user) });
     return;
@@ -1686,134 +1627,30 @@ async function handleMessage(
 }
 
 // ──────────────────── Notifications (cron) ────────────────────
+//
+// Cloudflare Free budget (KV limits are shared by the whole account, both bots):
+// 1 000 list / 1 000 writes / 100 000 reads per day. Therefore:
+//  * lesson reminders "15 minutes before class" were retired (they forced a full
+//    user scan every 5 minutes);
+//  * the user directory is read only when there is work: the 07:00 digest and a
+//    schedule-change check every 30 minutes during the day;
+//  * personal reminders are scanned with `list` only when the stored "next due"
+//    marker says something is due, plus a safety scan every 15 minutes.
 
-function buildReminderText(
-  lesson
-) {
-  const subj =
-    cleanSubject(
-      lesson['дисциплина']
-    );
+const CHANGE_CHECK_EVERY_MINUTES = 30;
+const CHANGE_CHECK_FIRST_HOUR = 6;
+const CHANGE_CHECK_LAST_HOUR = 22;
+const PERSONAL_NEXT_KEY = 'personal-reminders:next';
+const PERSONAL_SAFETY_SCAN_MINUTES = 15;
 
-  const room =
-    (lesson['аудитория'] || '')
-      .trim();
-
-  const teacher =
-    (
-      lesson['фиоПреподавателя'] ||
-      lesson['преподаватель'] ||
-      ''
-    ).trim();
-
-  let text =
-    `🔔 <b>Через ${REMINDER_MINUTES} минут пара</b>\n`;
-
-  text +=
-    `📚 ${esc(subj)}\n`;
-
-  text +=
-    `🕐 ${esc(lesson['начало'])}–${esc(lesson['конец'])}`;
-
-  if (room) {
-    text +=
-      `\n📍 ${esc(room)}`;
-  }
-
-  if (teacher) {
-    text +=
-      `\n👨‍🏫 ${esc(teacher)}`;
-  }
-
-  if (lesson['замена']) {
-    text +=
-      `\n⚠️ Замена`;
-  }
-
-  return text;
+function notificationPlan(parts) {
+  const daily = parts.hour === DAILY_HOUR && parts.minute < 5;
+  const changes = parts.hour >= CHANGE_CHECK_FIRST_HOUR && parts.hour <= CHANGE_CHECK_LAST_HOUR &&
+    parts.minute % CHANGE_CHECK_EVERY_MINUTES < 5;
+  return { daily, changes };
 }
 
-function buildReplacementText(
-  lesson,
-  dateStr
-) {
-  const subj =
-    cleanSubject(
-      lesson['дисциплина']
-    );
-
-  const room =
-    (lesson['аудитория'] || '')
-      .trim();
-
-  const teacher =
-    (
-      lesson['фиоПреподавателя'] ||
-      lesson['преподаватель'] ||
-      ''
-    ).trim();
-
-  const today =
-    moscowDateStr();
-
-  const tomorrow = addDaysMoscow(today, 1);
-
-  const when =
-    dateStr === today
-      ? 'Сегодня'
-      : dateStr === tomorrow
-        ? 'Завтра'
-        : formatRuDate(dateStr);
-
-  let text =
-    `⚠️ <b>Изменение расписания</b>\n`;
-
-  text +=
-    `📅 ${esc(when)}, ${esc(lesson['начало'])}\n`;
-
-  text +=
-    `📚 ${esc(subj)}`;
-
-  if (room) {
-    text +=
-      `\n📍 ${esc(room)}`;
-  }
-
-  if (teacher) {
-    text +=
-      `\n👨‍🏫 ${esc(teacher)}`;
-  }
-
-  return text;
-}
-
-/**
- * Process one group's lessons
- * for all subscribed users
- * of that group.
- */
-
-async function processGroupNotifications(env, groupId, users, todayStr, tomorrowStr, nowMin) {
-  let todayLessons = [];
-  try {
-    const lessons = await fetchSchedule(groupId, todayStr);
-    todayLessons = lessons.filter(l => String(l['дата'] || '').slice(0, 10) === todayStr)
-      .sort((a, b) => String(a['начало'] || '').localeCompare(String(b['начало'] || '')));
-  } catch (e) {
-    console.error('fetch today failed group', groupId, e);
-    return;
-  }
-
-  let tomorrowLessons = [];
-  let tomorrowFetched = false;
-  try {
-    const lessons = await fetchSchedule(groupId, tomorrowStr);
-    tomorrowLessons = lessons.filter(l => String(l['дата'] || '').slice(0, 10) === tomorrowStr);
-    tomorrowFetched = true;
-  } catch (e) {
-    console.error('fetch tomorrow failed group', groupId, e);
-  }
-
+async function processGroupChanges(env, groupId, users, todayStr, tomorrowStr) {
   async function checkChanges(dateStr, lessons) {
     const signatureSource = lessons.map(lesson => [
       lessonCode(lesson), lesson['начало'] || '', lesson['конец'] || '',
@@ -1830,6 +1667,11 @@ async function processGroupNotifications(env, groupId, users, todayStr, tomorrow
       return;
     }
     if (previous === signature) return;
+    // KV writes are the scarcest Free quota (1 000/day for the whole account). When
+    // everyone is reached, only the snapshot is written. Per-user "sent" markers are
+    // written only after a partial failure, so the retry 30 minutes later skips users
+    // who already got the message.
+    const delivered = [];
     let allDelivered = true;
     for (const user of users) {
       if (user.notifications === false || user.changeNotifications === false) continue;
@@ -1838,34 +1680,29 @@ async function processGroupNotifications(env, groupId, users, todayStr, tomorrow
       try {
         const result = await sendMessage(env, user.telegramId,
           `🔄 <b>Изменение расписания</b>\nВ расписании группы <b>${esc(user.groupName || groupId)}</b> обнаружены изменения на ${formatRuDate(dateStr)}.\n\nОткрой Mini App, чтобы посмотреть актуальное расписание.`);
-        if (result && result.ok) await markSent(env, key, 3 * 24 * 60 * 60);
+        if (result && result.ok) delivered.push(key);
         else allDelivered = false;
       } catch (error) {
         allDelivered = false;
-        console.error('schedule change notification failed', user.telegramId, error);
+        console.error('schedule change notification failed', error && error.message);
       }
     }
-    if (allDelivered) await env.KGEU_SCHEDULE.put(snapshotKey, signature, { expirationTtl: 3 * 24 * 60 * 60 });
+    if (allDelivered) {
+      await env.KGEU_SCHEDULE.put(snapshotKey, signature, { expirationTtl: 3 * 24 * 60 * 60 });
+    } else {
+      for (const key of delivered) await markSent(env, key, 3 * 24 * 60 * 60);
+    }
   }
 
-  await checkChanges(todayStr, todayLessons);
-  if (tomorrowFetched) await checkChanges(tomorrowStr, tomorrowLessons);
-
-  const reminderLessons = todayLessons.filter(lesson => {
-    const start = parseTimeMinutes(lesson['начало']);
-    if (start == null) return false;
-    const diff = start - nowMin;
-    return diff >= REMINDER_MINUTES && diff < REMINDER_MINUTES + 5;
-  });
-  for (const user of users) {
-    if (user.notifications === false || user.reminderNotifications === false) continue;
-    for (const lesson of reminderLessons) {
-      const code = lessonCode(lesson);
-      const key = notifKey(user.telegramId, code, 'reminder');
-      if (await wasSent(env, key)) continue;
-      const result = await sendMessage(env, user.telegramId, buildReminderText(lesson), { reply_markup: mainKeyboard(user) });
-      if (result && result.ok) await markSent(env, key);
+  for (const dateStr of [todayStr, tomorrowStr]) {
+    let lessons;
+    try {
+      lessons = (await fetchSchedule(groupId, dateStr)).filter(l => String(l['дата'] || '').slice(0, 10) === dateStr);
+    } catch (e) {
+      console.error('schedule fetch failed', groupId, dateStr, e && e.message);
+      continue;
     }
+    await checkChanges(dateStr, lessons);
   }
 }
 
@@ -1878,18 +1715,21 @@ async function sendDailyNotifications(env, users, dateStr) {
     byGroup.get(key).push(user);
   }
   for (const [groupId, groupUsers] of byGroup) {
+    // One KV marker per group and day instead of one per user: the digest runs on a
+    // single cron tick and KV writes are limited to 1 000 per day for the account.
+    const groupDailyKey = `daily-sent:${groupId}:${dateStr}`;
+    if (await wasSent(env, groupDailyKey)) continue;
     let lessons;
     try { lessons = await fetchSchedule(Number(groupId), dateStr); }
-    catch (e) { console.error('daily schedule fetch failed', groupId, e); continue; }
+    catch (e) { console.error('daily schedule fetch failed', groupId, e && e.message); continue; }
     const dayLessons = lessons.filter(l => String(l['дата'] || '').slice(0, 10) === dateStr)
       .sort((a, b) => String(a['начало'] || '').localeCompare(String(b['начало'] || '')));
     for (const user of groupUsers) {
-      const key = notifKey(user.telegramId, dateStr, 'daily');
-      if (await wasSent(env, key)) continue;
       const text = `🌅 <b>Доброе утро!</b>\n\nГруппа: <b>${esc(user.groupName || groupId)}</b>\n\n` + formatDaySchedule(dayLessons, dateStr);
-      const result = await sendMessage(env, user.telegramId, text, { reply_markup: mainKeyboard(user) });
-      if (result && result.ok) await markSent(env, key, 3 * 24 * 60 * 60);
+      try { await sendMessage(env, user.telegramId, text, { reply_markup: mainKeyboard(user) }); }
+      catch (e) { console.error('daily send failed', e && e.message); }
     }
+    await markSent(env, groupDailyKey, 2 * 24 * 60 * 60);
   }
 }
 
@@ -1897,7 +1737,29 @@ function personalReminderKey(telegramId, reminderId) {
   return `personal-reminder:${telegramId}:${reminderId}`;
 }
 
-async function processPersonalReminders(env, now = Date.now()) {
+async function readPersonalNextFire(env) {
+  const raw = await env.KGEU_SCHEDULE.get(PERSONAL_NEXT_KEY);
+  if (raw === null) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+async function notePersonalReminderFireAt(env, fireAt) {
+  const current = await readPersonalNextFire(env);
+  if (current === null || fireAt < current) {
+    await env.KGEU_SCHEDULE.put(PERSONAL_NEXT_KEY, String(fireAt));
+  }
+}
+
+async function processPersonalReminders(env, now = Date.now(), { force = false } = {}) {
+  if (!force) {
+    const minute = new Date(now).getUTCMinutes();
+    const nextFire = await readPersonalNextFire(env);
+    const safetyScan = minute % PERSONAL_SAFETY_SCAN_MINUTES === 0;
+    // An empty marker means "nothing scheduled" only after a scan has written it.
+    if (!safetyScan && nextFire !== null && nextFire > now) return;
+  }
+  let earliest = Infinity;
   let cursor;
   do {
     const page = await env.KGEU_SCHEDULE.list({ prefix: 'personal-reminder:', cursor, limit: 1000 });
@@ -1909,7 +1771,7 @@ async function processPersonalReminders(env, now = Date.now()) {
         continue;
       }
       const fireAt = Number(reminder.fireAt);
-      if (fireAt > now) continue;
+      if (fireAt > now) { earliest = Math.min(earliest, fireAt); continue; }
       if (fireAt < now - 10 * 60 * 1000) {
         await env.KGEU_SCHEDULE.delete(item.name);
         continue;
@@ -1918,90 +1780,72 @@ async function processPersonalReminders(env, now = Date.now()) {
         (reminder.note ? `\n\n${esc(reminder.note)}` : '');
       const result = await sendMessage(env, reminder.telegramId, text);
       if (result && result.ok) await env.KGEU_SCHEDULE.delete(item.name);
+      else earliest = Math.min(earliest, now + 60 * 1000); // retry next minute
     }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+  // "No reminders" is stored as a far-future marker so idle minutes cost one read.
+  const marker = String(Number.isFinite(earliest) ? earliest : 8640000000000000);
+  const previous = await env.KGEU_SCHEDULE.get(PERSONAL_NEXT_KEY);
+  if (previous !== marker) await env.KGEU_SCHEDULE.put(PERSONAL_NEXT_KEY, marker);
 }
 
-async function runNotificationsJob(env) {
-  const todayStr = moscowDateStr();
-  const nowMin = moscowMinutes();
-  const parts = moscowParts();
-  console.log('cron start', todayStr, 'min', nowMin, 'hour', parts.hour);
+async function runNotificationsJob(env, now = new Date()) {
+  const todayStr = moscowDateStr(now);
+  const parts = moscowParts(now);
+  const plan = notificationPlan(parts);
+  if (!plan.daily && !plan.changes) return;
+  scheduleMemo = new Map();
   let users;
   try { users = await listUsers(env); }
-  catch (e) { console.error('listUsers failed', e); return; }
-  if (parts.hour === DAILY_HOUR && parts.minute < 5) await sendDailyNotifications(env, users, todayStr);
+  catch (e) { console.error('listUsers failed', e && e.message); return; }
+  if (plan.daily) await sendDailyNotifications(env, users, todayStr);
+  if (!plan.changes) return;
   const byGroup = new Map();
   for (const user of users) {
-    if (!user.groupId || user.notifications === false) continue;
-    if (user.reminderNotifications === false && user.changeNotifications === false) continue;
+    if (!user.groupId || user.notifications === false || user.changeNotifications === false) continue;
     const gid = String(user.groupId);
     if (!byGroup.has(gid)) byGroup.set(gid, []);
     byGroup.get(gid).push(user);
   }
   for (const [gid, groupUsers] of byGroup.entries()) {
-    try { await processGroupNotifications(env, Number(gid), groupUsers, todayStr, addDaysMoscow(todayStr, 1), nowMin); }
-    catch (e) { console.error('processGroup failed', gid, e); }
+    try { await processGroupChanges(env, Number(gid), groupUsers, todayStr, addDaysMoscow(todayStr, 1)); }
+    catch (e) { console.error('processGroup failed', gid, e && e.message); }
   }
-  console.log('cron done');
 }
 
 // ──────────────────── HTTP / webhook ────────────────────
 
-async function handleWebhook(
-  request,
-  env
-) {
-  if (
-    request.method !== 'POST'
-  ) {
-    return new Response(
-      'KGEU Schedule Bot',
-      {
-        status: 200
-      }
-    );
-  }
+function constantTimeEqual(a, b) {
+  const left = String(a || '');
+  const right = String(b || '');
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  return diff === 0;
+}
+
+// Telegram sends the `secret_token` given to setWebhook in this header. While the
+// WEBHOOK_SECRET secret is not configured yet the check is skipped, so deploying
+// this code before the secret cannot take the bot offline.
+function isTrustedWebhook(request, env) {
+  if (!env.WEBHOOK_SECRET) return true;
+  return constantTimeEqual(request.headers.get('X-Telegram-Bot-Api-Secret-Token'), env.WEBHOOK_SECRET);
+}
+
+async function handleWebhook(request, env) {
+  if (request.method !== 'POST') return new Response('KGEU Schedule Bot', { status: 200 });
+  if (!isTrustedWebhook(request, env)) return new Response('forbidden', { status: 401 });
 
   let update;
+  try { update = await request.json(); }
+  catch { return new Response('bad json', { status: 400 }); }
 
   try {
-    update =
-      await request.json();
-  } catch {
-    return new Response(
-      'bad json',
-      {
-        status: 400
-      }
-    );
-  }
-
-  try {
-    if (
-      update.callback_query
-    ) {
-      await handleCallback(
-        env,
-        update.callback_query
-      );
-
-    } else if (
-      update.message
-    ) {
-      await handleMessage(
-        env,
-        update.message
-      );
-    }
-
+    if (update.callback_query) await handleCallback(env, update.callback_query);
+    else if (update.message) await handleMessage(env, update.message);
   } catch (e) {
-    console.error(
-      'update handler error',
-      e
-    );
-
+    console.error('update handler error', e && e.message);
     const unavailableText = 'Сервис временно перегружен. Данные группы не изменены. Попробуй ещё раз немного позже.';
     try {
       if (update.callback_query) {
@@ -2012,19 +1856,13 @@ async function handleWebhook(
         await sendMessage(env, update.message.chat.id, unavailableText);
       }
     } catch (notifyError) {
-      console.error('storage outage notification failed', notifyError);
+      console.error('storage outage notification failed', notifyError && notifyError.message);
     }
   }
-
-  return new Response(
-    'ok',
-    {
-      status: 200
-    }
-  );
+  return new Response('ok', { status: 200 });
 }
 
-// ──────────────────── Export ────────────────────
+// ──────────────────── Mini App personal reminders API ────────────────────
 
 function miniAppJson(request, data, status = 200) {
   const origin = request.headers.get('Origin') || '';
@@ -2061,6 +1899,8 @@ async function handleMiniAppReminders(request, env) {
     return miniAppJson(request, { ok: true, reminders });
   }
   if (request.method === 'POST') {
+    const declared = Number(request.headers.get('Content-Length') || 0);
+    if (declared > 8192) return miniAppJson(request, { ok: false, error: 'payload_too_large' }, 413);
     let payload;
     try { payload = await request.json(); } catch (_) { return miniAppJson(request, { ok: false, error: 'invalid_json' }, 400); }
     const title = String(payload && payload.title || '').trim().slice(0, 120);
@@ -2082,6 +1922,7 @@ async function handleMiniAppReminders(request, env) {
     const id = crypto.randomUUID();
     const reminder = { id, telegramId: String(tgUser.id), title, note, date, time, fireAt, createdAt: Date.now() };
     await env.KGEU_SCHEDULE.put(personalReminderKey(tgUser.id, id), JSON.stringify(reminder), { expirationTtl: 366 * 24 * 60 * 60 });
+    await notePersonalReminderFireAt(env, fireAt);
     return miniAppJson(request, { ok: true, reminder }, 201);
   }
   const id = String(new URL(request.url).searchParams.get('id') || '');
@@ -2092,157 +1933,28 @@ async function handleMiniAppReminders(request, env) {
   return miniAppJson(request, { ok: true, deleted: true });
 }
 
+// ──────────────────── Export ────────────────────
+
 export default {
-  async fetch(
-    request,
-    env,
-    ctx
-  ) {
-    const url =
-      new URL(
-        request.url
-      );
+  async fetch(request, env) {
+    const url = new URL(request.url);
 
-    // Telegram webhook
-    // ВАЖНО:
-    // POST / должен обрабатываться как webhook
-    // ДО health check для GET /
-
-    if (
-      url.pathname === '/webhook' ||
-      (
-        url.pathname === '/' &&
-        request.method === 'POST'
-      )
-    ) {
-      return handleWebhook(
-        request,
-        env
-      );
+    // Telegram webhook. POST / must be handled as a webhook before the GET health check.
+    if (url.pathname === '/webhook' || (url.pathname === '/' && request.method === 'POST')) {
+      return handleWebhook(request, env);
     }
 
-    // Health check
-
-    if (
-      url.pathname === '/' ||
-      url.pathname === '/health'
-    ) {
-      return new Response(
-        'ok',
-        {
-          status: 200
-        }
-      );
+    if (url.pathname === '/' || url.pathname === '/health') {
+      return new Response('ok', { status: 200 });
     }
-
-    // Manual cron trigger
-
-    if (
-      url.pathname === '/cron'
-    ) {
-      ctx.waitUntil(Promise.all([runNotificationsJob(env), processPersonalReminders(env)]));
-
-      return new Response(
-        'cron started',
-        {
-          status: 200
-        }
-      );
-    }
-
-    // Mini App:
-    // resolve Telegram user
-    // to saved group
 
     if (url.pathname === '/api/reminders') {
       return handleMiniAppReminders(request, env);
     }
 
-    if (
-      url.pathname === '/api/me'
-    ) {
-
-      // Browser preflight
-      // for the Mini App
-
-      if (
-        request.method === 'OPTIONS'
-      ) {
-        return new Response(
-          null,
-          {
-            status: 204,
-            headers: {
-              'Access-Control-Allow-Origin':
-                'https://mitrofanovdaniil53-max.github.io/kgeu-telegram-miniapp/',
-
-              'Access-Control-Allow-Headers':
-                'Content-Type, X-Telegram-Init-Data',
-
-              'Access-Control-Allow-Methods':
-                'GET, OPTIONS',
-
-              'Access-Control-Max-Age':
-                '86400',
-
-              'Vary':
-                'Origin'
-            }
-          }
-        );
-      }
-
-      const response =
-        await handleMiniAppMe(
-          request,
-          env
-        );
-
-      const headers =
-        new Headers(
-          response.headers
-        );
-
-      headers.set(
-        'Access-Control-Allow-Origin',
-        'https://mitrofanovdaniil53-max.github.io/kgeu-telegram-miniapp/'
-      );
-
-      headers.set(
-        'Access-Control-Allow-Headers',
-        'Content-Type, X-Telegram-Init-Data'
-      );
-
-      headers.set(
-        'Access-Control-Allow-Methods',
-        'GET, OPTIONS'
-      );
-
-      headers.set(
-        'Vary',
-        'Origin'
-      );
-
-      return new Response(
-        response.body,
-        {
-          status:
-            response.status,
-
-          statusText:
-            response.statusText,
-
-          headers
-        }
-      );
-    }
-
-    return new Response(
-      'Not found',
-      {
-        status: 404
-      }
-    );
+    // The former public `/cron` trigger and the unused `/api/me` route were removed:
+    // anyone could start the whole notification job and drain the KV quota.
+    return new Response('Not found', { status: 404 });
   },
 
   async scheduled(controller, env, ctx) {
