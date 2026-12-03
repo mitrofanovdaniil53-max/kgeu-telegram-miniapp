@@ -94,3 +94,5 @@ jobs:
         run: node --test tests/vk_bot_personal_reminders.test.cjs
       - name: Test VK light/dark mobile glass controls and group labels
         run: node --test tests/vk_dark_theme_group_display.test.cjs
+      - name: Test atomic sync revision and account-link merge
+        run: node --test tests/worker_sync_atomicity.test.cjs
