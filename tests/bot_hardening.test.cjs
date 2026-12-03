@@ -26,7 +26,7 @@ function makeKv(initial = {}) {
   const ops = { get: 0, list: 0, put: 0, delete: 0 };
   return {
     values, ops,
-    async get(key, type) { ops.get++; const v = values.get(key); if (v == null) return null; return type === 'json' ? JSON.parse(v) : v; },
+    async get(key, type) { ops.get++; const v = values.get(key); if (v == null) return null; const t = type && typeof type === 'object' ? type.type : type; return t === 'json' ? JSON.parse(v) : v; },
     async put(key, value) { ops.put++; values.set(key, String(value)); },
     async delete(key) { ops.delete++; values.delete(key); },
     async list({ prefix = '' } = {}) {
@@ -241,6 +241,18 @@ test('Telegram digest larger than one run continues on the next minute without d
   assert.ok(runs >= 3, 'needs several runs: ' + runs);
   assert.equal(sent.length, 100);
   assert.equal(new Set(sent).size, 100, 'nobody gets the digest twice');
+});
+
+test('Telegram cron run stops starting new work at its time limit', async () => {
+  const { sandbox, sent } = loadWorkerWithSend('workers/kgeu-schedule-bot/worker.js');
+  const users = {};
+  for (let i = 1; i <= 10; i++) users['user:' + i] = JSON.stringify({ telegramId: i, groupId: 5 });
+  const kv = makeKv({ ...users, 'job:changes:2026-12-03T0700': '{"done":true}' });
+  await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, 0), { left: 45, deadline: Date.now() - 1 });
+  assert.equal(sent.length, 0);
+  assert.notEqual(kv.values.get('job:daily:2026-12-03'), '{"done":true}', 'job resumes on the next minute');
+  await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, 1));
+  assert.equal(sent.length, 10);
 });
 
 test('Telegram users who blocked the bot are flagged once and skipped afterwards', async () => {

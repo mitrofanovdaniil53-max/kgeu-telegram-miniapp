@@ -112,11 +112,19 @@ function formatRuDate(dateStr) {
 // Cloudflare Free allows 50 outbound fetch() calls per invocation. Cron work gets an
 // explicit budget object; when it is spent the call is not made and the caller
 // continues on the next minute. Webhook replies pass no budget.
+// The budget also has a wall-clock deadline: a run must end before the next minute's
+// run starts, otherwise two runs would process the same job and send duplicates.
 const CRON_FETCH_BUDGET = 45;
+const CRON_RUN_MS = 40 * 1000;
+
+function cronBudget(now = Date.now()) {
+  return { left: CRON_FETCH_BUDGET, deadline: now + CRON_RUN_MS };
+}
 
 function takeBudget(budget) {
   if (!budget) return true;
   if (budget.left <= 0) return false;
+  if (budget.deadline && Date.now() > budget.deadline) { budget.left = 0; return false; }
   budget.left -= 1;
   return true;
 }
@@ -291,23 +299,21 @@ async function listUsers(env) {
       limit: 1000
     });
 
-    for (const key of page.keys) {
-      // Skip legacy `user:<id>:group` / `user:<id>:notify` keys: they are not profiles.
-      if (key.name.split(':').length !== 2) continue;
-      const raw = await env.KGEU_SCHEDULE.get(key.name);
-
-      if (!raw) {
-        continue;
-      }
-
-      try {
-        const u = JSON.parse(raw);
-
-        if (u && u.telegramId) {
-          users.push(u);
+    // Skip legacy `user:<id>:group` / `user:<id>:notify` keys: they are not profiles.
+    const names = page.keys.map(key => key.name).filter(name => name.split(':').length === 2);
+    // Read in parallel batches: sequential reads made a cron run last over a minute.
+    for (let i = 0; i < names.length; i += 25) {
+      const raws = await Promise.all(names.slice(i, i + 25).map(name =>
+        env.KGEU_SCHEDULE.get(name).catch(() => null)));
+      for (const raw of raws) {
+        if (!raw) continue;
+        try {
+          const u = JSON.parse(raw);
+          // VK profiles share the `user:` prefix (same namespace) and have no telegramId.
+          if (u && u.telegramId) users.push(u);
+        } catch {
+          // skip invalid records
         }
-      } catch {
-        // skip invalid records
       }
     }
 
@@ -1834,11 +1840,12 @@ async function runChangesJob(env, budget, users, state, todayStr) {
   return true;
 }
 
-async function runNotificationsJob(env, now = new Date(), budget = { left: CRON_FETCH_BUDGET }) {
+async function runNotificationsJob(env, now = new Date(), budget = cronBudget()) {
   const jobs = [];
   for (const job of notificationJobs(now)) {
     let state;
-    try { state = await env.KGEU_SCHEDULE.get(job.key, 'json'); } catch (_) { state = null; }
+    // Short edge cache (KV minimum, 30 s) so the next minute sees this run's progress.
+    try { state = await env.KGEU_SCHEDULE.get(job.key, { type: 'json', cacheTtl: 30 }); } catch (_) { state = null; }
     if (state && state.done) continue;
     jobs.push({ ...job, state: state || {} });
   }
@@ -1856,7 +1863,11 @@ async function runNotificationsJob(env, now = new Date(), budget = { left: CRON_
     if (done || JSON.stringify(next) !== before) {
       await env.KGEU_SCHEDULE.put(job.key, JSON.stringify(next), { expirationTtl: JOB_TTL_SECONDS });
     }
-    if (!done) return; // budget spent: the next minute continues
+    if (!done) {
+      console.log('notification job paused', job.kind, 'resumes next minute');
+      return; // budget or time spent: the next minute continues
+    }
+    console.log('notification job done', job.kind);
   }
 }
 
@@ -2113,7 +2124,7 @@ export default {
     if (controller.cron === '* * * * *') {
       // One budget for the whole run: reminders first (they are time-critical), then
       // the resumable digest / change-check jobs with what is left.
-      const budget = { left: CRON_FETCH_BUDGET };
+      const budget = cronBudget();
       ctx.waitUntil((async () => {
         try { await processPersonalReminders(env, Date.now(), { budget }); }
         catch (e) { console.error('personal reminders failed', e && e.message); }

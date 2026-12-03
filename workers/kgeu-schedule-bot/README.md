@@ -18,7 +18,7 @@ Configure **both** triggers (they are also in `wrangler.toml`):
 ```
 
 The Worker distinguishes them using `controller.cron`:
-- Every minute: personal reminders first, then the notification jobs: the 07:00 Europe/Moscow digest (window 07:00–07:59) and, from 06:00 to 22:59, one schedule-change check per half hour. A run spends at most 45 outbound requests (Cloudflare Free allows 50 per invocation: Telegram sends and schedule requests both count) and stores where it stopped in `job:daily:<date>` / `job:changes:<date>T<HHMM>`; the next minute continues. A finished job costs one KV read per minute.
+- Every minute: personal reminders first, then the notification jobs: the 07:00 Europe/Moscow digest (window 07:00–07:59) and, from 06:00 to 22:59, one schedule-change check per half hour. A run spends at most 45 outbound requests (Cloudflare Free allows 50 per invocation: Telegram sends and schedule requests both count) and at most 40 seconds (so it never overlaps the next minute's run, which would send duplicates), and stores where it stopped in `job:daily:<date>` / `job:changes:<date>T<HHMM>` (read with a 30-second edge cache); the next minute continues. User profiles are read in parallel batches of 25. A finished job costs one KV read per minute.
 - Every 5 minutes: webhook-secret upkeep only.
 
 Users who blocked the bot (Telegram answers 403) are flagged once (`unreachableAt` in the profile) and skipped; the flag is cleared when they write to the bot again.
