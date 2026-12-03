@@ -363,6 +363,7 @@ async function saveAccountState(env, identity, accountId, incoming) {
     }
   }
   let writeResult;
+  let newRevision = null;
   if (incoming.hasExpectedRevision) {
     // Atomic compare-and-swap: only the revision observed by the client may be replaced.
     // The SELECT guard permits a first insert only when the client observed revision 0.
@@ -385,6 +386,10 @@ async function saveAccountState(env, identity, accountId, incoming) {
     if (!writeResult.meta || Number(writeResult.meta.changes || 0) !== 1) {
       throw new Error('sync_revision_conflict');
     }
+    // The CAS statement only succeeds when the stored revision equals expectedRevision (0 = first insert),
+    // and it increments by exactly one, so the new revision is known without a second read. Reading it
+    // back with a separate SELECT could return a revision written by another device in between.
+    newRevision = incoming.expectedRevision + 1;
   } else {
     // Legacy clients and the account-link merge path may still use unconditional writes.
     writeResult = await env.DB.prepare(
@@ -426,6 +431,7 @@ async function saveAccountState(env, identity, accountId, incoming) {
     ).run();
   }
 
+  if (newRevision !== null) return { updatedAt: now, revision: newRevision };
   const row = await env.DB.prepare(
     'SELECT revision FROM account_state WHERE account_id = ? LIMIT 1'
   ).bind(accountId).first();
@@ -508,8 +514,9 @@ async function consumeAccountLinkCode(env, identity, code) {
     return { linked: true, alreadyLinked: true, accountId: sourceAccountId };
   }
 
-  // Hydrate both accounts (including legacy Telegram storage) before linking.
-  const sourceState = await unpackAccountState(env, sourceAccountId);
+  // Hydrate the target account (including legacy Telegram storage) before linking.
+  // The source account is read again inside the merge loop below so that a concurrent
+  // edit on the source device is never overwritten.
   const targetState = await unpackAccountState(env, currentAccountId);
 
   const existingProviderLink = await env.DB.prepare(
@@ -527,27 +534,49 @@ async function consumeAccountLinkCode(env, identity, code) {
   // The VK identity may already have its own cloud state (for example, tasks were
   // created before linking). Merge both accounts into the Telegram/source account
   // before moving the identity; never reject or overwrite that existing state.
-  if (targetState.found) {
-    const sourceEnvelope = sourceState.found ? sourceState : { serviceData: {}, personalData: { version: 1, notes: {} }, profileData: {} };
-    const merged = mergeAccountEnvelopes(sourceEnvelope, targetState);
-    const incoming = normalizeIncoming({
-      schemaVersion: Math.max(Number(sourceState.schemaVersion || 1), Number(targetState.schemaVersion || 1), 4),
-      serviceData: merged.serviceData,
-      personalData: merged.personalData,
-      profileData: merged.profileData
-    });
-    await saveAccountState(env, identity, sourceAccountId, incoming);
-  }
+  try {
+    if (targetState.found) {
+      // Compare-and-swap with a short retry: if the source account is edited from another device
+      // between our read and our write, re-read it and merge again instead of overwriting it.
+      let merged_ok = false;
+      for (let attempt = 0; attempt < 3 && !merged_ok; attempt++) {
+        const sourceState = await unpackAccountState(env, sourceAccountId);
+        const sourceEnvelope = sourceState.found ? sourceState : { serviceData: {}, personalData: { version: 1, notes: {} }, profileData: {} };
+        const merged = mergeAccountEnvelopes(sourceEnvelope, targetState);
+        const incoming = normalizeIncoming({
+          schemaVersion: Math.max(Number(sourceState.schemaVersion || 1), Number(targetState.schemaVersion || 1), 4),
+          serviceData: merged.serviceData,
+          personalData: merged.personalData,
+          profileData: merged.profileData,
+          expectedRevision: Number(sourceState.revision || 0)
+        });
+        try {
+          await saveAccountState(env, identity, sourceAccountId, incoming);
+          merged_ok = true;
+        } catch (error) {
+          if (!(error && error.message === 'sync_revision_conflict') || attempt === 2) throw error;
+        }
+      }
+    }
 
-  await env.DB.prepare(
-    'DELETE FROM account_identities WHERE provider = ? AND provider_user_id = ?'
-  ).bind(identity.provider, identity.userId).run();
-  await env.DB.prepare(
-    'INSERT INTO account_identities (provider, provider_user_id, account_id, linked_at) VALUES (?, ?, ?, ?)'
-  ).bind(identity.provider, identity.userId, sourceAccountId, now).run();
-  await env.DB.prepare(
-    'UPDATE accounts SET updated_at = ? WHERE account_id = ?'
-  ).bind(now, sourceAccountId).run();
+    // Move the identity and touch the account in ONE transaction: a failure in the middle can no
+    // longer leave the identity deleted but not re-inserted.
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM account_identities WHERE provider = ? AND provider_user_id = ?')
+        .bind(identity.provider, identity.userId),
+      env.DB.prepare('INSERT INTO account_identities (provider, provider_user_id, account_id, linked_at) VALUES (?, ?, ?, ?)')
+        .bind(identity.provider, identity.userId, sourceAccountId, now),
+      env.DB.prepare('UPDATE accounts SET updated_at = ? WHERE account_id = ?')
+        .bind(now, sourceAccountId)
+    ]);
+  } catch (error) {
+    // Nothing was linked: give the code back so the user can retry instead of waiting for a new one.
+    try {
+      await env.DB.prepare('UPDATE account_link_codes SET consumed_at = NULL WHERE code_hash = ? AND consumed_at = ?')
+        .bind(codeHash, now).run();
+    } catch (_) {}
+    throw error;
+  }
 
   const remaining = await env.DB.prepare(
     'SELECT 1 AS has_identity FROM account_identities WHERE account_id = ? LIMIT 1'
