@@ -1949,6 +1949,16 @@ async function runNotificationsJob(env) {
 
 // ──────────────────── HTTP / webhook ────────────────────
 
+// Constant-time string comparison for secrets (avoids timing side channels).
+function safeEqual(a, b) {
+  const x = String(a == null ? '' : a);
+  const y = String(b == null ? '' : b);
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x.charCodeAt(i) || 0) ^ (y.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
 async function handleWebhook(
   request,
   env
@@ -1962,6 +1972,17 @@ async function handleWebhook(
         status: 200
       }
     );
+  }
+
+  // Telegram sends the secret configured via setWebhook(secret_token) in this
+  // header. Enforced whenever TELEGRAM_WEBHOOK_SECRET is configured, so the
+  // secret can be rolled out (Worker secret + setWebhook) without downtime.
+  if (env.TELEGRAM_WEBHOOK_SECRET) {
+    const supplied =
+      request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+    if (!safeEqual(supplied, env.TELEGRAM_WEBHOOK_SECRET)) {
+      return new Response('forbidden', { status: 403 });
+    }
   }
 
   let update;
@@ -2140,6 +2161,16 @@ export default {
     if (
       url.pathname === '/cron'
     ) {
+      // Debug trigger only: the real schedule runs through scheduled(). Disabled
+      // (404) unless CRON_SECRET is configured and supplied in X-Cron-Secret, so
+      // outsiders cannot trigger notifications or burn KV quota.
+      if (
+        !env.CRON_SECRET ||
+        !safeEqual(request.headers.get('X-Cron-Secret') || '', env.CRON_SECRET)
+      ) {
+        return new Response('not found', { status: 404 });
+      }
+
       ctx.waitUntil(Promise.all([runNotificationsJob(env), processPersonalReminders(env)]));
 
       return new Response(
