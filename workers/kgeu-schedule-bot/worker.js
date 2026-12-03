@@ -218,6 +218,7 @@ async function saveUser(env, user) {
     createdAt: user.createdAt || Date.now()
   };
   await env.KGEU_SCHEDULE.put(key, JSON.stringify(data));
+  await addUserToIndex(env, data.telegramId);
   return data;
 }
 
@@ -262,41 +263,68 @@ async function migrateLegacyUser(env, telegramId) {
   }
 }
 
-async function listUsers(env) {
-  const users = [];
+// KV Free allows only 1 000 list() calls per day for the WHOLE Cloudflare account, so cron must not
+// list keys on every run. User ids live in one index key; a full list() rebuilds it at most hourly
+// (and as a fallback if the index is missing or unreadable). saveUser adds new users immediately.
+const USERS_INDEX_KEY = 'users-index';
+const USERS_INDEX_REBUILD_MS = 60 * 60 * 1000;
+
+async function readUsersIndex(env) {
+  try {
+    const index = await env.KGEU_SCHEDULE.get(USERS_INDEX_KEY, 'json');
+    if (index && Array.isArray(index.ids)) return index;
+  } catch (_) {}
+  return null;
+}
+
+async function addUserToIndex(env, telegramId) {
+  const id = String(telegramId);
+  try {
+    const index = await readUsersIndex(env);
+    // No index yet: the next listUsers() builds it with one full scan.
+    if (!index || index.ids.includes(id)) return;
+    index.ids.push(id);
+    await env.KGEU_SCHEDULE.put(USERS_INDEX_KEY, JSON.stringify(index));
+  } catch (e) {
+    console.error('users index update failed', e);
+  }
+}
+
+async function scanUserIds(env) {
+  const ids = [];
   let cursor;
-
   do {
-    const page = await env.KGEU_SCHEDULE.list({
-      prefix: 'user:',
-      cursor,
-      limit: 1000
-    });
-
+    const page = await env.KGEU_SCHEDULE.list({ prefix: 'user:', cursor, limit: 1000 });
     for (const key of page.keys) {
-      const raw = await env.KGEU_SCHEDULE.get(key.name);
-
-      if (!raw) {
-        continue;
-      }
-
-      try {
-        const u = JSON.parse(raw);
-
-        if (u && u.telegramId) {
-          users.push(u);
-        }
-      } catch {
-        // skip invalid records
-      }
+      // Only profile keys "user:<id>"; skip legacy "user:<id>:group" / "user:<id>:notify".
+      const match = /^user:(\d+)$/.exec(key.name);
+      if (match) ids.push(match[1]);
     }
-
-    cursor = page.list_complete
-      ? undefined
-      : page.cursor;
-
+    cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+  return ids;
+}
 
+async function listUsers(env, now = Date.now()) {
+  let index = await readUsersIndex(env);
+  if (!index || !(now - Number(index.rebuiltAt || 0) < USERS_INDEX_REBUILD_MS)) {
+    const ids = await scanUserIds(env);
+    index = { v: 1, ids, rebuiltAt: now };
+    try { await env.KGEU_SCHEDULE.put(USERS_INDEX_KEY, JSON.stringify(index)); }
+    catch (e) { console.error('users index write failed', e); }
+  }
+
+  const users = [];
+  for (const id of index.ids) {
+    const raw = await env.KGEU_SCHEDULE.get(userKey(id));
+    if (!raw) continue;
+    try {
+      const u = JSON.parse(raw);
+      if (u && u.telegramId) users.push(u);
+    } catch {
+      // skip invalid records
+    }
+  }
   return users;
 }
 
@@ -1897,30 +1925,97 @@ function personalReminderKey(telegramId, reminderId) {
   return `personal-reminder:${telegramId}:${reminderId}`;
 }
 
+// Personal reminders: cron runs every minute, so it must not list KV each time (see USERS_INDEX note).
+// One index key holds {k: reminder key, fireAt}. A full list() sweep runs every 10 minutes: it sends
+// anything still due, deletes stale records and heals the index (also for reminders created before
+// the index existed).
+const REMINDER_INDEX_KEY = 'reminder-index';
+const REMINDER_GRACE_MS = 10 * 60 * 1000;
+
+async function readReminderIndex(env) {
+  try {
+    const index = await env.KGEU_SCHEDULE.get(REMINDER_INDEX_KEY, 'json');
+    if (index && Array.isArray(index.items)) return index;
+  } catch (_) {}
+  return null;
+}
+
+async function writeReminderIndex(env, items) {
+  try { await env.KGEU_SCHEDULE.put(REMINDER_INDEX_KEY, JSON.stringify({ v: 1, items })); }
+  catch (e) { console.error('reminder index write failed', e); }
+}
+
+async function addToReminderIndex(env, key, fireAt) {
+  const index = (await readReminderIndex(env)) || { items: [] };
+  if (index.items.some((item) => item.k === key)) return;
+  index.items.push({ k: key, fireAt: Number(fireAt) });
+  await writeReminderIndex(env, index.items);
+}
+
+async function removeFromReminderIndex(env, key) {
+  const index = await readReminderIndex(env);
+  if (!index || !index.items.some((item) => item.k === key)) return;
+  await writeReminderIndex(env, index.items.filter((item) => item.k !== key));
+}
+
+// Returns true when the reminder is finished (sent, expired or invalid) and must leave the index.
+async function processOneReminder(env, key, now) {
+  let reminder;
+  try { reminder = await env.KGEU_SCHEDULE.get(key, 'json'); } catch (_) { reminder = null; }
+  if (!reminder || !Number.isFinite(Number(reminder.fireAt))) {
+    await env.KGEU_SCHEDULE.delete(key);
+    return true;
+  }
+  const fireAt = Number(reminder.fireAt);
+  if (fireAt > now) return false;
+  if (fireAt < now - REMINDER_GRACE_MS) {
+    await env.KGEU_SCHEDULE.delete(key);
+    return true;
+  }
+  const text = `🔔 <b>Напоминание</b>\n\n<b>${esc(reminder.title)}</b>\n📅 ${esc(formatRuDate(reminder.date))} · ${esc(reminder.time)}` +
+    (reminder.note ? `\n\n${esc(reminder.note)}` : '');
+  const result = await sendMessage(env, reminder.telegramId, text);
+  if (result && result.ok) {
+    await env.KGEU_SCHEDULE.delete(key);
+    return true;
+  }
+  return false;
+}
+
 async function processPersonalReminders(env, now = Date.now()) {
-  let cursor;
-  do {
-    const page = await env.KGEU_SCHEDULE.list({ prefix: 'personal-reminder:', cursor, limit: 1000 });
-    for (const item of page.keys) {
-      let reminder;
-      try { reminder = await env.KGEU_SCHEDULE.get(item.name, 'json'); } catch (_) { reminder = null; }
-      if (!reminder || !Number.isFinite(Number(reminder.fireAt))) {
-        await env.KGEU_SCHEDULE.delete(item.name);
-        continue;
+  const index = await readReminderIndex(env);
+  const sweep = !index || Math.floor(now / 60000) % 10 === 0;
+  const pending = new Map();
+  for (const item of (index ? index.items : [])) pending.set(item.k, Number(item.fireAt));
+
+  if (sweep) {
+    let cursor;
+    do {
+      const page = await env.KGEU_SCHEDULE.list({ prefix: 'personal-reminder:', cursor, limit: 1000 });
+      for (const item of page.keys) {
+        if (!pending.has(item.name)) pending.set(item.name, 0);
       }
-      const fireAt = Number(reminder.fireAt);
-      if (fireAt > now) continue;
-      if (fireAt < now - 10 * 60 * 1000) {
-        await env.KGEU_SCHEDULE.delete(item.name);
-        continue;
-      }
-      const text = `🔔 <b>Напоминание</b>\n\n<b>${esc(reminder.title)}</b>\n📅 ${esc(formatRuDate(reminder.date))} · ${esc(reminder.time)}` +
-        (reminder.note ? `\n\n${esc(reminder.note)}` : '');
-      const result = await sendMessage(env, reminder.telegramId, text);
-      if (result && result.ok) await env.KGEU_SCHEDULE.delete(item.name);
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  }
+
+  const next = [];
+  for (const [key, fireAt] of pending.entries()) {
+    // Index entries that are not due yet need no KV read at all.
+    if (!sweep && fireAt > now) { next.push({ k: key, fireAt }); continue; }
+    let done;
+    try { done = await processOneReminder(env, key, now); }
+    catch (e) { console.error('personal reminder failed', e); done = false; }
+    if (done) continue;
+    let known = fireAt;
+    if (!known) {
+      try { const r = await env.KGEU_SCHEDULE.get(key, 'json'); known = Number(r && r.fireAt) || 0; } catch (_) {}
     }
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
+    next.push({ k: key, fireAt: known });
+  }
+  // KV Free allows only 1 000 writes per day for the whole account: write the index only when it changed.
+  const before = JSON.stringify(index ? index.items : null);
+  if (JSON.stringify(next) !== before) await writeReminderIndex(env, next);
 }
 
 async function runNotificationsJob(env) {
@@ -2081,7 +2176,9 @@ async function handleMiniAppReminders(request, env) {
     if (existing.keys.length >= 50) return miniAppJson(request, { ok: false, error: 'reminder_limit_reached' }, 429);
     const id = crypto.randomUUID();
     const reminder = { id, telegramId: String(tgUser.id), title, note, date, time, fireAt, createdAt: Date.now() };
-    await env.KGEU_SCHEDULE.put(personalReminderKey(tgUser.id, id), JSON.stringify(reminder), { expirationTtl: 366 * 24 * 60 * 60 });
+    const reminderKey = personalReminderKey(tgUser.id, id);
+    await env.KGEU_SCHEDULE.put(reminderKey, JSON.stringify(reminder), { expirationTtl: 366 * 24 * 60 * 60 });
+    try { await addToReminderIndex(env, reminderKey, fireAt); } catch (e) { console.error('reminder index add failed', e); }
     return miniAppJson(request, { ok: true, reminder }, 201);
   }
   const id = String(new URL(request.url).searchParams.get('id') || '');
@@ -2089,6 +2186,7 @@ async function handleMiniAppReminders(request, env) {
   const key = personalReminderKey(tgUser.id, id);
   if (!await env.KGEU_SCHEDULE.get(key)) return miniAppJson(request, { ok: false, error: 'reminder_not_found' }, 404);
   await env.KGEU_SCHEDULE.delete(key);
+  try { await removeFromReminderIndex(env, key); } catch (e) { console.error('reminder index remove failed', e); }
   return miniAppJson(request, { ok: true, deleted: true });
 }
 
