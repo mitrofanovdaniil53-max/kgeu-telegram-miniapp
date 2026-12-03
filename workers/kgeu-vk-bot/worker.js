@@ -2759,8 +2759,15 @@ async function isTrustedCallback(update, env) {
     if (!registered) await markCallbackSecretRegistered(env);
     return true;
   }
+  if (hasSecret && !registered && !callbackMismatchLogged) {
+    // Diagnostic for the manual setup: the key typed in VK differs from the Worker
+    // secret. Values are never logged.
+    callbackMismatchLogged = true;
+    console.error("CALLBACK SECRET MISMATCH: VK sends a key that differs from VK_CALLBACK_SECRET; events are still accepted");
+  }
   return !registered;
 }
+let callbackMismatchLogged = false;
 
 async function ensureCallbackSecret(env) {
   if (env.VK_CALLBACK_SECRET || !env.VK_TOKEN) return;
