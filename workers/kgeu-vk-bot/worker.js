@@ -2245,32 +2245,22 @@ async function listUsers(env) {
         cursor,
       });
 
-    for (
-      const item of page.keys
-    ) {
-      if (
-        !item.name.startsWith(
-          USER_PREFIX
+    // Parallel batches: the namespace also holds Telegram profiles (`user:` prefix,
+    // no vkId), and sequential reads made a run take over a minute.
+    const names = page.keys
+      .map((item) => item.name)
+      .filter((name) => name.startsWith(USER_PREFIX));
+    for (let i = 0; i < names.length; i += 25) {
+      const batch = await Promise.all(
+        names.slice(i, i + 25).map((name) =>
+          env.KGEU_VK_USERS.get(name, "json").catch((e) => {
+            console.error("LIST USER PARSE ERROR", e?.message || e);
+            return null;
+          })
         )
-      ) {
-        continue;
-      }
-
-      try {
-        const user =
-          await env.KGEU_VK_USERS.get(
-            item.name,
-            "json"
-          );
-
-        if (user?.vkId) {
-          users.push(user);
-        }
-      } catch (e) {
-        console.error(
-          "LIST USER PARSE ERROR",
-          e?.stack || e
-        );
+      );
+      for (const user of batch) {
+        if (user?.vkId) users.push(user);
       }
     }
 
