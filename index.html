@@ -3595,11 +3595,13 @@ html.tg-dark .kgeu-note-icon.has-note{color:#8FB1FF;background:rgba(143,177,255,
     document.addEventListener('visibilitychange',function(){
       if(document.visibilityState==='visible') serviceAutoSync('visible');
     });
-    // Poll frequently while visible so other open devices reflect cloud changes quickly.
-    // This is a lightweight fallback to push notifications; background tabs are skipped.
+    // Poll while visible so other open devices reflect cloud changes. The interval is long on
+    // purpose: the shared Workers Free quota is 100 000 requests/day for ALL users, and the
+    // app also syncs immediately on return to the app (visibilitychange) and on every local edit.
     setInterval(function(){
+      if(window.__kgeuSyncAuthExpired)return;
       if(document.visibilityState==='visible'&&navigator.onLine!==false) serviceAutoSync('periodic');
-    },5000);
+    },45000);
     setTimeout(function(){serviceAutoSync('startup');},1400);
   }
   function serviceProfileSnapshot(){
