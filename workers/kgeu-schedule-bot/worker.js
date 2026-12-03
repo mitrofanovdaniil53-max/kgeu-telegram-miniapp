@@ -109,7 +109,20 @@ function formatRuDate(dateStr) {
 
 // ──────────────────── Telegram API ────────────────────
 
-async function tg(env, method, body) {
+// Cloudflare Free allows 50 outbound fetch() calls per invocation. Cron work gets an
+// explicit budget object; when it is spent the call is not made and the caller
+// continues on the next minute. Webhook replies pass no budget.
+const CRON_FETCH_BUDGET = 45;
+
+function takeBudget(budget) {
+  if (!budget) return true;
+  if (budget.left <= 0) return false;
+  budget.left -= 1;
+  return true;
+}
+
+async function tg(env, method, body, budget) {
+  if (!takeBudget(budget)) return { ok: false, budgetExhausted: true };
   const res = await fetch(
     `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
     {
@@ -138,6 +151,17 @@ async function sendMessage(env, chatId, text, extra = {}) {
     disable_web_page_preview: true,
     ...extra,
   });
+}
+
+// Cron sends: counted against the run's fetch budget.
+async function sendCronMessage(env, budget, chatId, text, extra = {}) {
+  return tg(env, 'sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    ...extra,
+  }, budget);
 }
 
 async function editMessage(env, chatId, messageId, text, extra = {}) {
@@ -389,9 +413,12 @@ function groupsFor(groups, faculty, course) {
 // keeps the run under the Workers Free limit of 50 outbound requests.
 let scheduleMemo = new Map();
 
-async function fetchSchedule(groupId, sdate) {
+class BudgetExhaustedError extends Error {}
+
+async function fetchSchedule(groupId, sdate, budget) {
   const memoKey = groupId + '|' + sdate;
   if (!scheduleMemo.has(memoKey)) {
+    if (!takeBudget(budget)) throw new BudgetExhaustedError('fetch budget exhausted');
     const pending = fetchScheduleUncached(groupId, sdate);
     scheduleMemo.set(memoKey, pending);
     pending.catch(() => scheduleMemo.delete(memoKey));
@@ -878,6 +905,8 @@ async function validateTelegramInitData(
 
 async function ensureUser(env, from) {
   let user = await getUser(env, from.id);
+  // The user wrote to the bot again, so it is no longer blocked: saveUser drops the flag.
+  if (user && user.unreachableAt) user = await saveUser(env, user);
   if (!user) {
     user = {
       telegramId: from.id, username: from.username || null, firstName: from.first_name || null,
@@ -1629,29 +1658,112 @@ async function handleMessage(
 
 // ──────────────────── Notifications (cron) ────────────────────
 //
-// Cloudflare Free budget (KV limits are shared by the whole account, both bots):
-// 1 000 list / 1 000 writes / 100 000 reads per day. Therefore:
-//  * lesson reminders "15 minutes before class" were retired (they forced a full
-//    user scan every 5 minutes);
-//  * the user directory is read only when there is work: the 07:00 digest and a
-//    schedule-change check every 30 minutes during the day;
+// Cloudflare Free limits shape this code:
+//  * KV (shared by the whole account and by BOTH bots, which use one namespace):
+//    1 000 list / 1 000 writes / 100 000 reads per day;
+//  * 50 outbound fetch() per invocation (Telegram sends and schedule requests).
+// Therefore:
+//  * lesson reminders "15 minutes before class" were retired;
+//  * notification work runs on the every-minute cron as resumable jobs: the 07:00
+//    digest (window 07:00–07:59) and a schedule-change check per half hour
+//    (06:00–22:59). Each run spends at most CRON_FETCH_BUDGET requests and stores
+//    where it stopped in one KV key; the next minute continues from there. Finished
+//    jobs cost one KV read per minute;
+//  * users who blocked the bot are flagged once and skipped until they write again;
 //  * personal reminders are scanned with `list` only when the stored "next due"
-//    marker says something is due, plus a safety scan every 15 minutes.
+//    marker says something is due, plus a safety scan every 15 minutes;
+//  * keys of the VK bot (same namespace) are never touched: VK reminders carry
+//    `vkId` instead of `telegramId`, VK job keys start with `vk-`.
 
-const CHANGE_CHECK_EVERY_MINUTES = 30;
 const CHANGE_CHECK_FIRST_HOUR = 6;
 const CHANGE_CHECK_LAST_HOUR = 22;
 const PERSONAL_NEXT_KEY = 'personal-reminders:next';
 const PERSONAL_SAFETY_SCAN_MINUTES = 15;
+const JOB_TTL_SECONDS = 2 * 24 * 60 * 60;
 
-function notificationPlan(parts) {
-  const daily = parts.hour === DAILY_HOUR && parts.minute < 5;
-  const changes = parts.hour >= CHANGE_CHECK_FIRST_HOUR && parts.hour <= CHANGE_CHECK_LAST_HOUR &&
-    parts.minute % CHANGE_CHECK_EVERY_MINUTES < 5;
-  return { daily, changes };
+function notificationJobs(now) {
+  const parts = moscowParts(now);
+  const today = moscowDateStr(now);
+  const jobs = [];
+  if (parts.hour === DAILY_HOUR) jobs.push({ kind: 'daily', key: `job:daily:${today}`, date: today });
+  if (parts.hour >= CHANGE_CHECK_FIRST_HOUR && parts.hour <= CHANGE_CHECK_LAST_HOUR) {
+    const half = parts.minute < 30 ? '00' : '30';
+    jobs.push({ kind: 'changes', key: `job:changes:${today}T${String(parts.hour).padStart(2, '0')}${half}`, date: today });
+  }
+  return jobs;
 }
 
-async function processGroupChanges(env, groupId, users, todayStr, tomorrowStr) {
+function isBlockedResult(result) {
+  return !!(result && result.ok === false && result.error_code === 403);
+}
+
+// Telegram answers 403 when the user blocked the bot or deleted the account. Flag the
+// profile once (one KV write) so later runs skip it; ensureUser clears the flag.
+async function markUnreachable(env, user) {
+  try {
+    const raw = await env.KGEU_SCHEDULE.get(userKey(user.telegramId));
+    const stored = raw ? JSON.parse(raw) : null;
+    if (!stored || !stored.telegramId || stored.unreachableAt) return;
+    stored.unreachableAt = Date.now();
+    await env.KGEU_SCHEDULE.put(userKey(user.telegramId), JSON.stringify(stored));
+  } catch (e) {
+    console.error('mark unreachable failed', e && e.message);
+  }
+}
+
+function groupUsersBy(users, wants) {
+  const byGroup = new Map();
+  for (const user of users) {
+    if (!user.groupId || user.unreachableAt || !wants(user)) continue;
+    const gid = Number(user.groupId);
+    if (!Number.isFinite(gid)) continue;
+    if (!byGroup.has(gid)) byGroup.set(gid, []);
+    byGroup.get(gid).push(user);
+  }
+  for (const list of byGroup.values()) list.sort((a, b) => Number(a.telegramId) - Number(b.telegramId));
+  return [...byGroup.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+// Returns 'sent' | 'blocked' (never retry) | 'failed' (may retry) | 'budget'.
+async function deliver(env, budget, user, text, extra) {
+  let result;
+  try { result = await sendCronMessage(env, budget, user.telegramId, text, extra); }
+  catch (e) { console.error('send failed', e && e.message); return 'failed'; }
+  if (result && result.budgetExhausted) return 'budget';
+  if (result && result.ok) return 'sent';
+  if (isBlockedResult(result)) { await markUnreachable(env, user); return 'blocked'; }
+  return 'failed';
+}
+
+// Daily digest. State: { g: last finished group id, u: last user id sent in group g+ }.
+async function runDailyJob(env, budget, users, state, dateStr) {
+  const groups = groupUsersBy(users, u => u.notifications !== false && u.dailyNotifications !== false);
+  for (const [groupId, groupUsers] of groups) {
+    if (state.g != null && groupId <= state.g) continue;
+    const pending = groupUsers.filter(u => state.ug !== groupId || Number(u.telegramId) > Number(state.u));
+    if (!pending.length) { state.g = groupId; continue; }
+    let lessons;
+    try { lessons = await fetchSchedule(groupId, dateStr, budget); }
+    catch (e) {
+      if (e instanceof BudgetExhaustedError) return false;
+      console.error('daily schedule fetch failed', groupId, e && e.message);
+      state.g = groupId;
+      continue;
+    }
+    const dayLessons = lessons.filter(l => String(l['дата'] || '').slice(0, 10) === dateStr)
+      .sort((a, b) => String(a['начало'] || '').localeCompare(String(b['начало'] || '')));
+    for (const user of pending) {
+      const text = `🌅 <b>Доброе утро!</b>\n\nГруппа: <b>${esc(user.groupName || groupId)}</b>\n\n` + formatDaySchedule(dayLessons, dateStr);
+      if (await deliver(env, budget, user, text, { reply_markup: mainKeyboard(user) }) === 'budget') return false;
+      state.ug = groupId;
+      state.u = Number(user.telegramId);
+    }
+    state.g = groupId;
+  }
+  return true;
+}
+
+async function processGroupChanges(env, budget, groupId, users, todayStr, tomorrowStr) {
   async function checkChanges(dateStr, lessons) {
     const signatureSource = lessons.map(lesson => [
       lessonCode(lesson), lesson['начало'] || '', lesson['конец'] || '',
@@ -1665,77 +1777,97 @@ async function processGroupChanges(env, groupId, users, todayStr, tomorrowStr) {
     const previous = await env.KGEU_SCHEDULE.get(snapshotKey);
     if (previous === null) {
       await env.KGEU_SCHEDULE.put(snapshotKey, signature, { expirationTtl: 3 * 24 * 60 * 60 });
-      return;
+      return true;
     }
-    if (previous === signature) return;
-    // KV writes are the scarcest Free quota (1 000/day for the whole account). When
-    // everyone is reached, only the snapshot is written. Per-user "sent" markers are
-    // written only after a partial failure, so the retry 30 minutes later skips users
-    // who already got the message.
+    if (previous === signature) return true;
+    // KV writes are the scarcest Free quota. When everyone is reached (blocked users
+    // count as reached), only the snapshot is written. Per-user "sent" markers are
+    // written only when a run stops part-way, so the retry skips users already told.
     const delivered = [];
-    let allDelivered = true;
+    let complete = true;
+    let outOfBudget = false;
     for (const user of users) {
-      if (user.notifications === false || user.changeNotifications === false) continue;
       const key = `schedule-change:${user.telegramId}:${dateStr}:${signature}`;
       if (await wasSent(env, key)) continue;
-      try {
-        const result = await sendMessage(env, user.telegramId,
-          `🔄 <b>Изменение расписания</b>\nВ расписании группы <b>${esc(user.groupName || groupId)}</b> обнаружены изменения на ${formatRuDate(dateStr)}.\n\nОткрой Mini App, чтобы посмотреть актуальное расписание.`);
-        if (result && result.ok) delivered.push(key);
-        else allDelivered = false;
-      } catch (error) {
-        allDelivered = false;
-        console.error('schedule change notification failed', error && error.message);
-      }
+      const outcome = await deliver(env, budget, user,
+        `🔄 <b>Изменение расписания</b>\nВ расписании группы <b>${esc(user.groupName || groupId)}</b> обнаружены изменения на ${formatRuDate(dateStr)}.\n\nОткрой Mini App, чтобы посмотреть актуальное расписание.`);
+      if (outcome === 'budget') { complete = false; outOfBudget = true; break; }
+      if (outcome === 'sent') delivered.push(key);
+      else if (outcome === 'failed') complete = false; // retried in the next half hour
     }
-    if (allDelivered) {
+    if (complete) {
       await env.KGEU_SCHEDULE.put(snapshotKey, signature, { expirationTtl: 3 * 24 * 60 * 60 });
     } else {
       for (const key of delivered) await markSent(env, key, 3 * 24 * 60 * 60);
     }
+    return !outOfBudget;
   }
 
   for (const dateStr of [todayStr, tomorrowStr]) {
     let lessons;
     try {
-      lessons = (await fetchSchedule(groupId, dateStr)).filter(l => String(l['дата'] || '').slice(0, 10) === dateStr);
+      lessons = (await fetchSchedule(groupId, dateStr, budget)).filter(l => String(l['дата'] || '').slice(0, 10) === dateStr);
     } catch (e) {
+      if (e instanceof BudgetExhaustedError) return false;
       console.error('schedule fetch failed', groupId, dateStr, e && e.message);
       continue;
     }
-    await checkChanges(dateStr, lessons);
+    if (!await checkChanges(dateStr, lessons)) return false;
   }
+  return true;
 }
 
-async function sendDailyNotifications(env, users, dateStr) {
-  const byGroup = new Map();
-  for (const user of users) {
-    if (!user.groupId || user.notifications === false || user.dailyNotifications === false) continue;
-    const key = String(user.groupId);
-    if (!byGroup.has(key)) byGroup.set(key, []);
-    byGroup.get(key).push(user);
+// Change check. State: { g: last fully checked group id }.
+async function runChangesJob(env, budget, users, state, todayStr) {
+  const groups = groupUsersBy(users, u => u.notifications !== false && u.changeNotifications !== false);
+  const tomorrowStr = addDaysMoscow(todayStr, 1);
+  for (const [groupId, groupUsers] of groups) {
+    if (state.g != null && groupId <= state.g) continue;
+    // A group needs up to two schedule requests; do not start it without them.
+    if (budget.left < 2) return false;
+    let finished;
+    try { finished = await processGroupChanges(env, budget, groupId, groupUsers, todayStr, tomorrowStr); }
+    catch (e) { console.error('processGroup failed', groupId, e && e.message); finished = true; }
+    if (!finished) return false;
+    state.g = groupId;
   }
-  for (const [groupId, groupUsers] of byGroup) {
-    // One KV marker per group and day instead of one per user: the digest runs on a
-    // single cron tick and KV writes are limited to 1 000 per day for the account.
-    const groupDailyKey = `daily-sent:${groupId}:${dateStr}`;
-    if (await wasSent(env, groupDailyKey)) continue;
-    let lessons;
-    try { lessons = await fetchSchedule(Number(groupId), dateStr); }
-    catch (e) { console.error('daily schedule fetch failed', groupId, e && e.message); continue; }
-    const dayLessons = lessons.filter(l => String(l['дата'] || '').slice(0, 10) === dateStr)
-      .sort((a, b) => String(a['начало'] || '').localeCompare(String(b['начало'] || '')));
-    for (const user of groupUsers) {
-      const text = `🌅 <b>Доброе утро!</b>\n\nГруппа: <b>${esc(user.groupName || groupId)}</b>\n\n` + formatDaySchedule(dayLessons, dateStr);
-      try { await sendMessage(env, user.telegramId, text, { reply_markup: mainKeyboard(user) }); }
-      catch (e) { console.error('daily send failed', e && e.message); }
+  return true;
+}
+
+async function runNotificationsJob(env, now = new Date(), budget = { left: CRON_FETCH_BUDGET }) {
+  const jobs = [];
+  for (const job of notificationJobs(now)) {
+    let state;
+    try { state = await env.KGEU_SCHEDULE.get(job.key, 'json'); } catch (_) { state = null; }
+    if (state && state.done) continue;
+    jobs.push({ ...job, state: state || {} });
+  }
+  if (!jobs.length || budget.left <= 0) return;
+  scheduleMemo = new Map();
+  let users;
+  try { users = await listUsers(env); }
+  catch (e) { console.error('listUsers failed', e && e.message); return; }
+  for (const job of jobs) {
+    const before = JSON.stringify(job.state);
+    const done = job.kind === 'daily'
+      ? await runDailyJob(env, budget, users, job.state, job.date)
+      : await runChangesJob(env, budget, users, job.state, job.date);
+    const next = done ? { done: true } : job.state;
+    if (done || JSON.stringify(next) !== before) {
+      await env.KGEU_SCHEDULE.put(job.key, JSON.stringify(next), { expirationTtl: JOB_TTL_SECONDS });
     }
-    await markSent(env, groupDailyKey, 2 * 24 * 60 * 60);
+    if (!done) return; // budget spent: the next minute continues
   }
 }
 
 function personalReminderKey(telegramId, reminderId) {
   return `personal-reminder:${telegramId}:${reminderId}`;
+}
+
+// The VK bot stores its reminders under the same `personal-reminder:` prefix (shared
+// namespace). Those have `vkId` and no `telegramId`: leave them alone.
+function isTelegramReminder(reminder) {
+  return !!(reminder && /^\d+$/.test(String(reminder.telegramId || '')));
 }
 
 async function readPersonalNextFire(env) {
@@ -1752,7 +1884,7 @@ async function notePersonalReminderFireAt(env, fireAt) {
   }
 }
 
-async function processPersonalReminders(env, now = Date.now(), { force = false } = {}) {
+async function processPersonalReminders(env, now = Date.now(), { force = false, budget = null } = {}) {
   if (!force) {
     const minute = new Date(now).getUTCMinutes();
     const nextFire = await readPersonalNextFire(env);
@@ -1767,7 +1899,8 @@ async function processPersonalReminders(env, now = Date.now(), { force = false }
     for (const item of page.keys) {
       let reminder;
       try { reminder = await env.KGEU_SCHEDULE.get(item.name, 'json'); } catch (_) { reminder = null; }
-      if (!reminder || !Number.isFinite(Number(reminder.fireAt))) {
+      if (reminder && reminder.vkId != null && !isTelegramReminder(reminder)) continue; // VK bot's
+      if (!isTelegramReminder(reminder) || !Number.isFinite(Number(reminder.fireAt))) {
         await env.KGEU_SCHEDULE.delete(item.name);
         continue;
       }
@@ -1779,8 +1912,9 @@ async function processPersonalReminders(env, now = Date.now(), { force = false }
       }
       const text = `🔔 <b>Напоминание</b>\n\n<b>${esc(reminder.title)}</b>\n📅 ${esc(formatRuDate(reminder.date))} · ${esc(reminder.time)}` +
         (reminder.note ? `\n\n${esc(reminder.note)}` : '');
-      const result = await sendMessage(env, reminder.telegramId, text);
+      const result = await sendCronMessage(env, budget, reminder.telegramId, text);
       if (result && result.ok) await env.KGEU_SCHEDULE.delete(item.name);
+      else if (isBlockedResult(result)) await env.KGEU_SCHEDULE.delete(item.name);
       else earliest = Math.min(earliest, now + 60 * 1000); // retry next minute
     }
     cursor = page.list_complete ? undefined : page.cursor;
@@ -1789,30 +1923,6 @@ async function processPersonalReminders(env, now = Date.now(), { force = false }
   const marker = String(Number.isFinite(earliest) ? earliest : 8640000000000000);
   const previous = await env.KGEU_SCHEDULE.get(PERSONAL_NEXT_KEY);
   if (previous !== marker) await env.KGEU_SCHEDULE.put(PERSONAL_NEXT_KEY, marker);
-}
-
-async function runNotificationsJob(env, now = new Date()) {
-  const todayStr = moscowDateStr(now);
-  const parts = moscowParts(now);
-  const plan = notificationPlan(parts);
-  if (!plan.daily && !plan.changes) return;
-  scheduleMemo = new Map();
-  let users;
-  try { users = await listUsers(env); }
-  catch (e) { console.error('listUsers failed', e && e.message); return; }
-  if (plan.daily) await sendDailyNotifications(env, users, todayStr);
-  if (!plan.changes) return;
-  const byGroup = new Map();
-  for (const user of users) {
-    if (!user.groupId || user.notifications === false || user.changeNotifications === false) continue;
-    const gid = String(user.groupId);
-    if (!byGroup.has(gid)) byGroup.set(gid, []);
-    byGroup.get(gid).push(user);
-  }
-  for (const [gid, groupUsers] of byGroup.entries()) {
-    try { await processGroupChanges(env, Number(gid), groupUsers, todayStr, addDaysMoscow(todayStr, 1)); }
-    catch (e) { console.error('processGroup failed', gid, e && e.message); }
-  }
 }
 
 // ──────────────────── HTTP / webhook ────────────────────
@@ -1932,7 +2042,7 @@ async function handleMiniAppReminders(request, env) {
       const page = await env.KGEU_SCHEDULE.list({ prefix, cursor, limit: 1000 });
       for (const item of page.keys) {
         const reminder = await env.KGEU_SCHEDULE.get(item.name, 'json');
-        if (reminder && Number(reminder.fireAt) > Date.now()) reminders.push(reminder);
+        if (reminder && String(reminder.telegramId) === String(tgUser.id) && Number(reminder.fireAt) > Date.now()) reminders.push(reminder);
       }
       cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
@@ -1969,7 +2079,8 @@ async function handleMiniAppReminders(request, env) {
   const id = String(new URL(request.url).searchParams.get('id') || '');
   if (!/^[0-9a-f-]{36}$/i.test(id)) return miniAppJson(request, { ok: false, error: 'invalid_reminder_id' }, 400);
   const key = personalReminderKey(tgUser.id, id);
-  if (!await env.KGEU_SCHEDULE.get(key)) return miniAppJson(request, { ok: false, error: 'reminder_not_found' }, 404);
+  const stored = await env.KGEU_SCHEDULE.get(key, 'json');
+  if (!stored || String(stored.telegramId) !== String(tgUser.id)) return miniAppJson(request, { ok: false, error: 'reminder_not_found' }, 404);
   await env.KGEU_SCHEDULE.delete(key);
   return miniAppJson(request, { ok: true, deleted: true });
 }
@@ -2000,12 +2111,18 @@ export default {
 
   async scheduled(controller, env, ctx) {
     if (controller.cron === '* * * * *') {
-      ctx.waitUntil(processPersonalReminders(env));
+      // One budget for the whole run: reminders first (they are time-critical), then
+      // the resumable digest / change-check jobs with what is left.
+      const budget = { left: CRON_FETCH_BUDGET };
+      ctx.waitUntil((async () => {
+        try { await processPersonalReminders(env, Date.now(), { budget }); }
+        catch (e) { console.error('personal reminders failed', e && e.message); }
+        await runNotificationsJob(env, new Date(), budget);
+      })());
       return;
     }
-    ctx.waitUntil((async () => {
-      try { await ensureWebhookSecret(env); } catch (e) { console.error('webhook secret setup failed', e && e.message); }
-      await runNotificationsJob(env);
-    })());
+    // `*/5 * * * *`: housekeeping only. Notifications run on the every-minute trigger
+    // so that two parallel invocations never process the same job.
+    ctx.waitUntil(ensureWebhookSecret(env).catch(e => console.error('webhook secret setup failed', e && e.message)));
   },
 };

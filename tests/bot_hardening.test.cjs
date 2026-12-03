@@ -68,13 +68,17 @@ test('Telegram bot no longer exposes a public cron trigger or the unused /api/me
 });
 
 test('Telegram notification job reads the user directory only when there is work', async () => {
-  const quiet = makeKv({ 'user:1': JSON.stringify({ telegramId: 1, groupId: 5 }) });
+  const quiet = makeKv({ 'user:1': JSON.stringify({ telegramId: 1, groupId: 5 }), 'job:changes:2026-12-03T1000': '{"done":true}' });
   await tg.sandbox.runNotificationsJob({ KGEU_SCHEDULE: quiet }, moscow(10, 12));
-  assert.equal(quiet.ops.list, 0, 'no list between change checks');
+  assert.equal(quiet.ops.list, 0, 'no list once the half-hour check is done');
+  assert.equal(quiet.ops.get, 1, 'a finished window costs one KV read');
 
   const busy = makeKv({ 'user:1': JSON.stringify({ telegramId: 1, groupId: 5 }) });
   await tg.sandbox.runNotificationsJob({ KGEU_SCHEDULE: busy }, moscow(10, 31));
   assert.equal(busy.ops.list, 1, 'change check runs every 30 minutes');
+  assert.equal(busy.values.get('job:changes:2026-12-03T1030'), '{"done":true}');
+  await tg.sandbox.runNotificationsJob({ KGEU_SCHEDULE: busy }, moscow(10, 32));
+  assert.equal(busy.ops.list, 1, 'the finished window is not scanned again');
 
   const night = makeKv({ 'user:1': JSON.stringify({ telegramId: 1, groupId: 5 }) });
   await tg.sandbox.runNotificationsJob({ KGEU_SCHEDULE: night }, moscow(2, 0));
@@ -126,14 +130,19 @@ function vkEvent(body) {
   return new Request('https://vk-bot.test/', { method: 'POST', body: JSON.stringify(body) });
 }
 
-test('VK Callback API rejects events without the configured secret', async () => {
-  const env = { VK_CALLBACK_SECRET: 'vk-secret', CONFIRMATION_CODE: 'abc123', KGEU_VK_USERS: makeKv() };
+test('VK Callback API turns strict after the first event with the right key, whatever the setup order', async () => {
+  // Separate isolate: the "registered" flag is cached per isolate.
+  const fresh = loadWorker('workers/kgeu-vk-bot/worker.js');
+  const kv = makeKv();
+  const env = { VK_CALLBACK_SECRET: 'vk-secret', CONFIRMATION_CODE: 'abc123', KGEU_VK_USERS: kv };
   const base = { type: 'confirmation', group_id: 241328142 };
-  assert.equal((await vk.worker.fetch(vkEvent(base), env, ctx)).status, 403);
-  assert.equal((await vk.worker.fetch(vkEvent({ ...base, secret: 'nope-nope' }), env, ctx)).status, 403);
-  const ok = await vk.worker.fetch(vkEvent({ ...base, secret: 'vk-secret' }), env, ctx);
+  assert.equal((await fresh.worker.fetch(vkEvent(base), env, ctx)).status, 200, 'key not yet typed in VK: still served');
+  const ok = await fresh.worker.fetch(vkEvent({ ...base, secret: 'vk-secret' }), env, ctx);
   assert.equal(ok.status, 200);
   assert.equal(await ok.text(), 'abc123');
+  assert.equal(kv.values.get('callback-secret:registered:v1'), '1');
+  assert.equal((await fresh.worker.fetch(vkEvent(base), env, ctx)).status, 403, 'no key after confirmation');
+  assert.equal((await fresh.worker.fetch(vkEvent({ ...base, secret: 'nope-nope' }), env, ctx)).status, 403, 'wrong key');
 });
 
 test('VK Callback API rejects events addressed to another community', async () => {
@@ -161,11 +170,11 @@ test('VK bot does not log message texts or sender IDs', async () => {
 });
 
 test('VK cron reads the user directory only for the 07:00 digest and 30-minute change checks', async () => {
-  const quiet = makeKv({ 'user:1': JSON.stringify({ vkId: 1, groupId: 5 }), 'personal-reminders:next': String(Date.now() + 86_400_000) });
+  const quiet = makeKv({ 'user:1': JSON.stringify({ vkId: 1, groupId: 5 }), 'vk-personal-reminders:next': String(Date.now() + 86_400_000) });
   await vk.sandbox.runCron({ KGEU_VK_USERS: quiet }, moscow(10, 12));
   assert.equal(quiet.ops.list, 0);
 
-  const busy = makeKv({ 'user:1': JSON.stringify({ vkId: 1, groupId: 5 }), 'personal-reminders:next': String(Date.now() + 86_400_000) });
+  const busy = makeKv({ 'user:1': JSON.stringify({ vkId: 1, groupId: 5 }), 'vk-personal-reminders:next': String(Date.now() + 86_400_000) });
   await vk.sandbox.runCron({ KGEU_VK_USERS: busy }, moscow(10, 31));
   assert.ok(busy.ops.list >= 1);
 });
@@ -187,13 +196,15 @@ function loadWorkerWithSend(file, sendOk = () => true) {
     fetch: async (url, options = {}) => {
       const u = String(url);
       if (u.includes('sendMessage') || u.includes('messages.send')) {
-        const body = typeof options.body === 'string' ? options.body : '';
+        const body = options.body == null ? '' : String(options.body);
         let chat = '';
         try { chat = String(JSON.parse(body).chat_id); } catch (_) { chat = new URLSearchParams(body).get('peer_id') || new URLSearchParams(body).get('user_id') || ''; }
         sent.push(chat);
         const ok = sendOk(chat);
-        if (u.includes('messages.send')) return new Response(JSON.stringify(ok ? { response: 1 } : { error: { error_code: 901, error_msg: 'denied' } }), { status: 200 });
-        return new Response(JSON.stringify({ ok }), { status: ok ? 200 : 403 });
+        if (u.includes('messages.send')) return new Response(JSON.stringify(ok === true ? { response: 1 } : { error: { error_code: 901, error_msg: 'denied' } }), { status: 200 });
+        if (ok === true) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        const code = ok === 'blocked' ? 403 : 500;
+        return new Response(JSON.stringify({ ok: false, error_code: code, description: 'test' }), { status: code });
       }
       return new Response(JSON.stringify({ data: { rasp: [] } }), { status: 200 });
     }
@@ -202,17 +213,49 @@ function loadWorkerWithSend(file, sendOk = () => true) {
   return { sandbox, sent };
 }
 
-test('Telegram 07:00 digest costs one KV write per group, not per user, and is not repeated', async () => {
+test('Telegram 07:00 digest costs one KV write per run, not per user, and is not repeated', async () => {
   const { sandbox, sent } = loadWorkerWithSend('workers/kgeu-schedule-bot/worker.js');
   const users = {};
   for (let i = 1; i <= 30; i++) users['user:' + i] = JSON.stringify({ telegramId: i, groupId: 5, groupName: 'Г-1' });
-  const kv = makeKv(users);
+  const kv = makeKv({ ...users, 'job:changes:2026-12-03T0700': '{"done":true}' });
   await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, 0));
   assert.equal(sent.length, 30);
-  const dailyWrites = [...kv.values.keys()].filter(k => k.startsWith('daily-sent:') || k.startsWith('notification:'));
-  assert.deepEqual(dailyWrites, ['daily-sent:5:2026-12-03']);
-  await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, 0));
+  const writes = [...kv.values.keys()].filter(k => !k.startsWith('user:') && !k.startsWith('job:changes:'));
+  assert.deepEqual(writes, ['job:daily:2026-12-03']);
+  await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, 1));
   assert.equal(sent.length, 30, 'a repeated tick must not resend the digest');
+});
+
+test('Telegram digest larger than one run continues on the next minute without duplicates', async () => {
+  const { sandbox, sent } = loadWorkerWithSend('workers/kgeu-schedule-bot/worker.js');
+  const users = {};
+  for (let i = 1; i <= 100; i++) users['user:' + i] = JSON.stringify({ telegramId: i, groupId: 100 + (i % 7), groupName: 'Г' });
+  const kv = makeKv({ ...users, 'job:changes:2026-12-03T0700': '{"done":true}' });
+  let runs = 0;
+  while (!String(kv.values.get('job:daily:2026-12-03') || '').includes('done') && runs < 10) {
+    const budget = { left: 45 };
+    await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, runs), budget);
+    assert.ok(budget.left >= 0);
+    runs++;
+  }
+  assert.ok(runs >= 3, 'needs several runs: ' + runs);
+  assert.equal(sent.length, 100);
+  assert.equal(new Set(sent).size, 100, 'nobody gets the digest twice');
+});
+
+test('Telegram users who blocked the bot are flagged once and skipped afterwards', async () => {
+  const { sandbox, sent } = loadWorkerWithSend('workers/kgeu-schedule-bot/worker.js', chat => chat === '2' ? 'blocked' : true);
+  const kv = makeKv({
+    'user:1': JSON.stringify({ telegramId: 1, groupId: 5 }),
+    'user:2': JSON.stringify({ telegramId: 2, groupId: 5 }),
+    'job:changes:2026-12-03T0700': '{"done":true}', 'job:changes:2026-12-04T0700': '{"done":true}'
+  });
+  await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, moscow(7, 0));
+  assert.deepEqual(sent, ['1', '2']);
+  assert.ok(JSON.parse(kv.values.get('user:2')).unreachableAt);
+  sent.length = 0;
+  await sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, new Date(Date.UTC(2026, 11, 4, 4, 0)));
+  assert.deepEqual(sent, ['1'], 'blocked user skipped the next day');
 });
 
 test('Telegram change notice writes per-user markers only after a partial failure', async () => {
@@ -226,6 +269,7 @@ test('Telegram change notice writes per-user markers only after a partial failur
   assert.equal([...kv.values.keys()].filter(k => k.startsWith('schedule-change:')).length, 0);
 
   const flaky = loadWorkerWithSend('workers/kgeu-schedule-bot/worker.js', chat => chat !== '3');
+  // chat 3 fails with a temporary error (500), so it is retried; 403 would mean "blocked".
   const kv2 = makeKv({ ...users, 'schedule-snapshot:5:2026-12-03': 'old' });
   await flaky.sandbox.runNotificationsJob({ KGEU_SCHEDULE: kv2, BOT_TOKEN: 't' }, moscow(10, 30));
   assert.equal(kv2.values.get('schedule-snapshot:5:2026-12-03'), 'old', 'snapshot kept so the failed user is retried');
@@ -239,13 +283,42 @@ test('VK 07:00 digest costs one KV write per group and is not repeated', async (
   const { sandbox, sent } = loadWorkerWithSend('workers/kgeu-vk-bot/worker.js');
   const users = {};
   for (let i = 1; i <= 20; i++) users['user:' + i] = JSON.stringify({ vkId: i, groupId: 5, groupName: 'Г-1', dailyNotifications: true, changeNotifications: false });
-  const kv = makeKv({ ...users, 'personal-reminders:next': String(Date.now() + 86_400_000) });
+  const kv = makeKv({ ...users, 'vk-personal-reminders:next': String(Date.now() + 86_400_000) });
   await sandbox.runCron({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, moscow(7, 0));
   assert.equal(sent.length, 20);
-  const notificationKeys = [...kv.values.keys()].filter(k => !k.startsWith('user:') && k !== 'personal-reminders:next');
-  assert.deepEqual(notificationKeys, ['daily-sent:5:2026-12-03']);
-  await sandbox.runCron({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, moscow(7, 0));
+  const notificationKeys = [...kv.values.keys()].filter(k => !k.startsWith('user:') && k !== 'vk-personal-reminders:next').sort();
+  assert.deepEqual(notificationKeys, ['vk-daily-sent:5:2026-12-03', 'vk-job:daily:2026-12-03']);
+  await sandbox.runCron({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, moscow(7, 5));
   assert.equal(sent.length, 20);
+});
+
+test('VK digest that exceeds one run continues on the next tick without duplicates', async () => {
+  const { sandbox, sent } = loadWorkerWithSend('workers/kgeu-vk-bot/worker.js');
+  const users = {};
+  for (let i = 1; i <= 60; i++) users['user:' + i] = JSON.stringify({ vkId: i, groupId: 10 + (i % 4), groupName: 'Г', dailyNotifications: true, changeNotifications: false });
+  const kv = makeKv({ ...users, 'vk-personal-reminders:next': String(Date.now() + 86_400_000) });
+  await sandbox.runCron({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, moscow(7, 0));
+  assert.ok(sent.length < 60 && sent.length > 0, 'first tick stops within its budget: ' + sent.length);
+  assert.equal(kv.values.has('vk-job:daily:2026-12-03'), false);
+  await sandbox.runCron({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, moscow(7, 5));
+  assert.equal(sent.length, 60);
+  assert.equal(new Set(sent).size, 60);
+  assert.equal(kv.values.get('vk-job:daily:2026-12-03'), '1');
+});
+
+test('the two bots share one KV namespace without touching each other\'s keys', async () => {
+  const now = Date.UTC(2026, 11, 3, 10, 0); // safety-scan minute for both bots
+  const tgReminder = JSON.stringify({ id: 'a', telegramId: '11', title: 'T', date: '2026-12-04', time: '10:00', fireAt: now + 86_400_000 });
+  const vkReminder = JSON.stringify({ id: 'b', vkId: 22, title: 'V', date: '2026-12-04', time: '11:00', fireAt: now + 90_000_000 });
+  const kv = makeKv({ 'personal-reminder:11:a': tgReminder, 'personal-reminder:22:b': vkReminder });
+  await tg.sandbox.processPersonalReminders({ KGEU_SCHEDULE: kv, BOT_TOKEN: 't' }, now);
+  await vk.sandbox.processPersonalReminders({ KGEU_VK_USERS: kv, VK_TOKEN: 't' }, now);
+  assert.equal(kv.values.get('personal-reminder:11:a'), tgReminder, 'VK bot keeps Telegram reminders');
+  assert.equal(kv.values.get('personal-reminder:22:b'), vkReminder, 'Telegram bot keeps VK reminders');
+  assert.equal(kv.values.get('personal-reminders:next'), String(now + 86_400_000), 'Telegram marker counts only Telegram reminders');
+  assert.equal(kv.values.get('vk-personal-reminders:next'), String(now + 90_000_000), 'VK has its own marker');
+  const vkSource = fs.readFileSync('workers/kgeu-vk-bot/worker.js', 'utf8');
+  assert.ok(!vkSource.includes('`daily-sent:'), 'VK digest markers must not collide with Telegram');
 });
 
 // ── Self-registered webhook secrets (derived from the bot token) ──────────────
@@ -303,7 +376,10 @@ test('VK bot writes a token-derived secret into its own Callback API server and 
   const event = (extra = {}) => vkEvent({ type: 'confirmation', group_id: 241328142, ...extra });
 
   assert.equal((await bot.worker.fetch(event(), env, ctx)).status, 200);
-  assert.equal((await bot.worker.fetch(event({ secret: 'forged' }), env, ctx)).status, 403);
+  // Before registration a forged key is no worse than no key (both accepted, as before
+  // the rollout); it must not switch the bot to strict mode.
+  assert.equal((await bot.worker.fetch(event({ secret: 'forged' }), env, ctx)).status, 200);
+  assert.equal(env.KGEU_VK_USERS.values.has('callback-secret:registered:v1'), false);
 
   await bot.sandbox.ensureCallbackSecret(env);
   const edits = bot.calls.filter(c => c.url.includes('groups.editCallbackServer'));
@@ -314,6 +390,7 @@ test('VK bot writes a token-derived secret into its own Callback API server and 
   assert.equal(body.get('secret_key'), secret);
 
   assert.equal((await bot.worker.fetch(event(), env, ctx)).status, 403, 'after registration: key required');
+  assert.equal((await bot.worker.fetch(event({ secret: 'forged' }), env, ctx)).status, 403, 'after registration: wrong key rejected');
   assert.equal((await bot.worker.fetch(event({ secret }), env, ctx)).status, 200);
 });
 
