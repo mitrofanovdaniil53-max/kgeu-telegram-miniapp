@@ -667,7 +667,7 @@ export default {
       return json(request, { ok: true, service: 'kgeu-student-service', version: 'v24-hardened', database: !!env.DB, vkAuthConfigured: !!env.VK_APP_SECRET });
     }
 
-    const publicProxy = (url.pathname === '/api/rasp' || url.pathname === '/api/groups') && request.method === 'GET';
+    const publicProxy = (url.pathname === '/api/rasp' || url.pathname === '/api/groups' || url.pathname === '/api/teachers') && request.method === 'GET';
     if (publicProxy) {
       try {
         await enforceRateLimit(env.RATE_LIMIT_PUBLIC, 'ip:' + clientIp(request));
@@ -678,15 +678,21 @@ export default {
 
     // Public read-only proxy for the KGEU timetable API. Mini App WebViews can be
     // blocked by upstream browser CORS even when the API is reachable server-side.
+    // Exactly one subject: a group (idGroup) or a teacher (idTeacher).
     if (url.pathname === '/api/rasp' && request.method === 'GET') {
-      const groupId = url.searchParams.get('idGroup') || '';
+      const groupId = url.searchParams.get('idGroup');
+      const teacherId = url.searchParams.get('idTeacher');
+      const subjectKey = groupId !== null && teacherId === null ? 'idGroup'
+        : teacherId !== null && groupId === null ? 'idTeacher'
+        : '';
+      const subjectId = subjectKey === 'idGroup' ? groupId : (teacherId || '');
       const sdate = url.searchParams.get('sdate') || '';
-      if (!/^\d{1,10}$/.test(groupId) || Number(groupId) <= 0 || !isValidIsoDate(sdate) || !isScheduleDateInRange(sdate)) {
+      if (!subjectKey || !/^\d{1,10}$/.test(subjectId) || Number(subjectId) <= 0 || !isValidIsoDate(sdate) || !isScheduleDateInRange(sdate)) {
         return json(request, { ok: false, error: 'invalid_schedule_query' }, 400);
       }
       try {
         const upstreamUrl = new URL('https://kabinet.kgeu.ru/api/Rasp');
-        upstreamUrl.searchParams.set('idGroup', groupId);
+        upstreamUrl.searchParams.set(subjectKey, subjectId);
         upstreamUrl.searchParams.set('sdate', sdate);
         const upstream = await fetch(upstreamUrl.toString(), {
           cf: { cacheTtl: 300, cacheEverything: true },
@@ -724,6 +730,33 @@ export default {
         return json(request, payload);
       } catch (error) {
         return json(request, { ok: false, error: 'group_directory_unavailable' }, 502);
+      }
+    }
+
+    // Public, read-only proxy for the KGEU teacher directory (full names and ids
+    // usable with /api/rasp?idTeacher=). One request replaces scanning every group.
+    if (url.pathname === '/api/teachers' && request.method === 'GET') {
+      const year = url.searchParams.get('year') || '2026-2027';
+      if (!/^\d{4}-\d{4}$/.test(year)) {
+        return json(request, { ok: false, error: 'invalid_year' }, 400);
+      }
+      try {
+        const upstream = await fetch(
+          'https://kabinet.kgeu.ru/api/raspTeacherlist?year=' + encodeURIComponent(year),
+          { cf: { cacheTtl: 21600, cacheEverything: true } }
+        );
+        if (!upstream.ok) return json(request, { ok: false, error: 'teacher_directory_upstream', status: upstream.status }, 502);
+        const payload = await upstream.json();
+        if (!payload || !Array.isArray(payload.data) || !payload.data.length) {
+          return json(request, { ok: false, error: 'teacher_directory_invalid_response' }, 502);
+        }
+        const data = payload.data
+          .filter((t) => t && Number.isInteger(t.id) && t.id > 0 && typeof t.name === 'string' && t.name.trim())
+          .map((t) => ({ id: t.id, name: t.name.replace(/\s+/g, ' ').trim() }));
+        if (!data.length) return json(request, { ok: false, error: 'teacher_directory_invalid_response' }, 502);
+        return json(request, { data });
+      } catch (error) {
+        return json(request, { ok: false, error: 'teacher_directory_unavailable' }, 502);
       }
     }
 

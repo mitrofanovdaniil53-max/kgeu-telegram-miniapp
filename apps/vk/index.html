@@ -2237,6 +2237,7 @@ html.vk-light .kgeu-note-icon { color:#667085; }
   );
   const API = 'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev/api/rasp';
   const GROUP_DIRECTORY_API = 'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev/api/groups?year=2026-2027';
+  const TEACHER_DIRECTORY_API = 'https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev/api/teachers?year=2026-2027';
   const GROUP_DIRECTORY_CACHE_KEY = 'kgeu_vk_group_directory_2026_2027';
   const GROUP_DIRECTORY_TTL = 6 * 60 * 60 * 1000;
   const FIRST_STUDY = new Date('2026-09-02T00:00:00');
@@ -3113,7 +3114,7 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     }
     return html;
   }
-  const TEACHER_INDEX_KEY = 'kgeu_vk_teacher_index_v1';
+  const TEACHER_INDEX_KEY = 'kgeu_vk_teacher_index_v2';
   const TEACHER_INDEX_TTL = 12 * 60 * 60 * 1000;
   let universityTeacherIndex = null;
   let teacherIndexPromise = null;
@@ -3133,7 +3134,8 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     localTeacherItems().concat(universityTeacherIndex||[]).forEach(function(x){
       if(!x||!x.name)return; const key=String(x.id||x.name).trim();
       if(!map.has(key))map.set(key,{id:x.id,name:x.name,groups:Array.isArray(x.groups)?x.groups.slice(0,8):[]});
-      else if(Array.isArray(x.groups))x.groups.forEach(function(g){if(map.get(key).groups.indexOf(g)<0&&map.get(key).groups.length<8)map.get(key).groups.push(g);});
+      else{const cur=map.get(key);if(String(x.name).length>String(cur.name).length)cur.name=x.name;}
+      if(Array.isArray(x.groups))x.groups.forEach(function(g){if(map.get(key).groups.indexOf(g)<0&&map.get(key).groups.length<8)map.get(key).groups.push(g);});
     });
     return Array.from(map.values()).sort(function(a,b){return formatTeacherFullName(a.name).localeCompare(formatTeacherFullName(b.name),'ru');});
   }
@@ -3148,20 +3150,24 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     else teachers.forEach(function(x){const display=formatTeacherFullName(x.name);html+='<button class="teacher-item" data-teacher-id="'+escapeHtml(x.id||'')+'" data-teacher-name="'+escapeHtml(x.name)+'" data-teacher-display="'+escapeHtml(display)+'">'+escapeHtml(display)+'</button>';});
     html+='</div></div>'; return html;
   }
-  function teacherIndexDates(){
-    const base=new Date();base.setHours(0,0,0,0);const day=base.getDay()||7;const monday=new Date(base);monday.setDate(base.getDate()-(day-1));
-    const out=[];for(let i=0;i<5;i++){const d=new Date(monday);d.setDate(monday.getDate()+i);out.push(toApiDate(d));}return out;
-  }
+  // Один запрос к справочнику преподавателей КГЭУ вместо обхода всех групп
+  // (раньше 668 групп × 5 дней ≈ 3300 запросов и упор в лимит прокси).
   async function buildUniversityTeacherIndex(){
     if(teacherIndexPromise)return teacherIndexPromise;
     const cached=readTeacherIndexCache();if(cached&&cached.length){universityTeacherIndex=cached;return cached;}
     teacherIndexPromise=(async function(){
-      const groups=await loadGroupDirectory(),dates=teacherIndexDates(),map=new Map();let done=0,total=groups.length*dates.length;
-      const progress=document.getElementById('teacher-index-progress');if(progress)progress.textContent='Подготовка: '+groups.length+' групп · 5 учебных дней';
-      const jobs=[];groups.forEach(function(g){dates.forEach(function(d){jobs.push({g:g,d:d});});});let cursor=0;
-      const worker=async function(){while(cursor<jobs.length){const job=jobs[cursor++];try{const data=await fetchRasp({idGroup:job.g.id,sdate:job.d},{updateMeta:false});(Array.isArray(data)?data:[]).forEach(function(raw){const x=normalizeLesson(raw);if(!x.teacher)return;const key=String(x.teacherId||x.teacher).trim();if(!map.has(key))map.set(key,{id:x.teacherId,name:x.teacher,groups:[]});const item=map.get(key);if(item.groups.indexOf(job.g.name)<0&&item.groups.length<8)item.groups.push(job.g.name);});}catch(e){}done++;if(progress&&(done%5===0||done===total))progress.textContent='Индекс КГЭУ: '+done+' / '+total+' запросов · найдено '+map.size+' преподавателей';}};
-      await Promise.all(Array.from({length:6},worker));
-      const items=Array.from(map.values()).sort(function(a,b){return formatTeacherFullName(a.name).localeCompare(formatTeacherFullName(b.name),'ru');});universityTeacherIndex=items;saveTeacherIndexCache(items);if(progress)progress.textContent='Готово: '+items.length+' преподавателей · кэш на 12 часов';return items;
+      const progress=document.getElementById('teacher-index-progress');
+      const res=await fetchWithTimeout(TEACHER_DIRECTORY_API,null,12000);
+      if(!res.ok)throw new Error('teachers API '+res.status);
+      const data=await res.json();
+      const items=(Array.isArray(data&&data.data)?data.data:[])
+        .filter(function(t){return t&&t.id&&t.name;})
+        .map(function(t){return {id:t.id,name:String(t.name).replace(/\s+/g,' ').trim(),groups:[]};})
+        .sort(function(a,b){return formatTeacherFullName(a.name).localeCompare(formatTeacherFullName(b.name),'ru');});
+      if(!items.length)throw new Error('teachers API empty');
+      universityTeacherIndex=items;saveTeacherIndexCache(items);
+      if(progress)progress.textContent='Готово: '+items.length+' преподавателей КГЭУ · список обновляется раз в 12 часов';
+      return items;
     })().finally(function(){teacherIndexPromise=null;});return teacherIndexPromise;
   }
 
@@ -3626,9 +3632,9 @@ html.vk-light .kgeu-note-icon { color:#667085; }
     if(teacherIndexBtn) teacherIndexBtn.addEventListener('click',function(){
       teacherIndexBtn.disabled=true;
       const progress=document.getElementById('teacher-index-progress');
-      if(progress)progress.textContent='Загружаем расписание групп…';
+      if(progress)progress.textContent='Загружаем список преподавателей КГЭУ…';
       buildUniversityTeacherIndex().then(function(){render();}).catch(function(err){
-        if(progress)progress.textContent='Не удалось построить индекс. Попробуйте ещё раз.';
+        if(progress)progress.textContent='Не удалось загрузить список. Попробуйте ещё раз.';
         teacherIndexBtn.disabled=false;console.error(err);
       });
     });

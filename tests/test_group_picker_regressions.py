@@ -25,6 +25,29 @@ class GroupPickerRegressionTest(unittest.TestCase):
         self.assertIn("group_directory_invalid_response", source)
         self.assertIn("group_directory_unavailable", source)
 
+    def test_teacher_search_uses_one_directory_request_on_both_frontends(self):
+        expected = "https://kgeu-telegram-miniapp.2vkv544dmd.workers.dev/api/teachers?year=2026-2027"
+        for relative, platform in (("index.html", "tg"), ("apps/vk/index.html", "vk")):
+            source = (ROOT / relative).read_text(encoding="utf-8")
+            with self.subTest(frontend=relative):
+                self.assertIn(expected, source)
+                start = source.index("async function buildUniversityTeacherIndex()")
+                end = source.index("})().finally(", start)
+                builder = source[start:end]
+                self.assertIn("fetchWithTimeout(TEACHER_DIRECTORY_API", builder)
+                # The old index scanned every group for every weekday (~3300 requests)
+                # and called an undefined helper, so it never found anyone.
+                self.assertNotIn("fetchRasp(", builder)
+                self.assertNotIn("loadGroupDirectory(", builder)
+                self.assertNotIn("normalizeLesson(", source)
+                self.assertIn(f"'kgeu_{platform}_teacher_index_v2'", source)
+
+    def test_worker_has_public_read_only_teacher_directory_route(self):
+        source = (ROOT / "backend" / "worker.js").read_text(encoding="utf-8")
+        self.assertIn("url.pathname === '/api/teachers' && request.method === 'GET'", source)
+        self.assertIn("https://kabinet.kgeu.ru/api/raspTeacherlist?year=", source)
+        self.assertIn("url.pathname === '/api/teachers') && request.method === 'GET';", source)
+
     def test_group_search_selection_waits_for_explicit_save(self):
         for relative in ("index.html", "apps/vk/index.html"):
             source = (ROOT / relative).read_text(encoding="utf-8")
