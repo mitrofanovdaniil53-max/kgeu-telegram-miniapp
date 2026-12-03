@@ -131,7 +131,7 @@ function kgeuSetNote(subject, value) {
 }
 </script>
 
-<script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
+<script src="https://unpkg.com/@vkontakte/vk-bridge@3.0.2/dist/browser.min.js" integrity="sha384-8K7KdNdtyf4bfQKPtkFUE/XpmZs7mvXeU35WT+sO8mWa2ThX7Cz4y4kzyAVcp2B2" crossorigin="anonymous"></script>
   <style>
     :root {
       --bg: #f5f7fa;
@@ -2040,6 +2040,14 @@ html.vk-light .service-pill { color:#475569 !important; }
 html.vk-light .service-page .service-status.upcoming,
 html.vk-light .service-page .service-pill { color:#475569 !important; }
 html.vk-light .kgeu-note-icon { color:#667085; }
+</style>
+<style id="kgeu-tap-targets">
+/* Enlarge tap areas to 44x44 without changing the visual size or layout. */
+.top-shell .icon-btn, .kgeu-note-icon { position: relative; }
+.top-shell .icon-btn::after { content: ""; position: absolute; inset: -4px; }
+.kgeu-note-icon::after { content: ""; position: absolute; inset: -7px; }
+.tabs .tab { position: relative; }
+.tabs .tab::after { content: ""; position: absolute; left: 0; right: 0; top: -3px; bottom: -3px; }
 </style>
 </head>
 <body>
