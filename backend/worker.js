@@ -268,37 +268,50 @@ async function resolveAccount(env, identity) {
   return String(row.account_id);
 }
 
+// Copies a Telegram account's pre-account-model data (student_services) into
+// account_state the first time the account is touched. Returns true when legacy data
+// exists (account_state then has a row), so callers never mistake an old Telegram
+// user for a brand-new account.
+async function hydrateLegacyAccountState(env, accountId) {
+  const telegramIdentity = await env.DB.prepare(
+    "SELECT provider_user_id FROM account_identities WHERE account_id = ? AND provider = 'telegram' LIMIT 1"
+  ).bind(accountId).first();
+  if (!telegramIdentity) return false;
+  const legacy = await env.DB.prepare(
+    'SELECT service_json, schema_version, device_id, updated_at FROM student_services WHERE telegram_user_id = ? LIMIT 1'
+  ).bind(String(telegramIdentity.provider_user_id)).first();
+  if (!legacy) return false;
+  const unpacked = unpackStoredValue(legacy.service_json);
+  const envelope = {
+    envelopeVersion: SYNC_ENVELOPE_VERSION,
+    serviceData: unpacked.serviceData,
+    personalData: unpacked.personalData || { version: 1, notes: {} },
+    profileData: unpacked.profileData || {},
+  };
+  const now = Number(legacy.updated_at || Date.now());
+  await env.DB.prepare(
+    'INSERT OR IGNORE INTO account_state (account_id, state_json, schema_version, revision, updated_at) VALUES (?, ?, ?, 1, ?)'
+  ).bind(accountId, JSON.stringify(envelope), Number(legacy.schema_version || 1), now).run();
+  return true;
+}
+
+// Revision metadata only: no state document is read or parsed (it can be ~900 KB).
+async function readAccountStateHead(env, accountId) {
+  const selectHead = () => env.DB.prepare(
+    'SELECT revision, updated_at FROM account_state WHERE account_id = ? LIMIT 1'
+  ).bind(accountId).first();
+  let head = await selectHead();
+  if (!head && await hydrateLegacyAccountState(env, accountId)) head = await selectHead();
+  if (!head) return { found: false, updatedAt: null, revision: 0 };
+  return { found: true, revision: Number(head.revision || 1), updatedAt: Number(head.updated_at || 0) };
+}
+
 async function unpackAccountState(env, accountId) {
-  let row = await env.DB.prepare(
+  const selectState = () => env.DB.prepare(
     'SELECT state_json, schema_version, revision, updated_at FROM account_state WHERE account_id = ? LIMIT 1'
   ).bind(accountId).first();
-
-  if (!row) {
-    const telegramIdentity = await env.DB.prepare(
-      "SELECT provider_user_id FROM account_identities WHERE account_id = ? AND provider = 'telegram' LIMIT 1"
-    ).bind(accountId).first();
-    if (telegramIdentity) {
-      const legacy = await env.DB.prepare(
-        'SELECT service_json, schema_version, device_id, updated_at FROM student_services WHERE telegram_user_id = ? LIMIT 1'
-      ).bind(String(telegramIdentity.provider_user_id)).first();
-      if (legacy) {
-        const unpacked = unpackStoredValue(legacy.service_json);
-        const envelope = {
-          envelopeVersion: SYNC_ENVELOPE_VERSION,
-          serviceData: unpacked.serviceData,
-          personalData: unpacked.personalData || { version: 1, notes: {} },
-          profileData: unpacked.profileData || {},
-        };
-        const now = Number(legacy.updated_at || Date.now());
-        await env.DB.prepare(
-          'INSERT OR IGNORE INTO account_state (account_id, state_json, schema_version, revision, updated_at) VALUES (?, ?, ?, 1, ?)'
-        ).bind(accountId, JSON.stringify(envelope), Number(legacy.schema_version || 1), now).run();
-        row = await env.DB.prepare(
-          'SELECT state_json, schema_version, revision, updated_at FROM account_state WHERE account_id = ? LIMIT 1'
-        ).bind(accountId).first();
-      }
-    }
-  }
+  let row = await selectState();
+  if (!row && await hydrateLegacyAccountState(env, accountId)) row = await selectState();
 
   if (!row) return { found: false, updatedAt: null, revision: 0 };
   let envelope;
@@ -430,6 +443,8 @@ async function saveAccountState(env, identity, accountId, incoming) {
       }
     }
   }
+  // Serialized once: the document can be ~900 KB and is written to two tables.
+  const stateJson = JSON.stringify(incoming.envelope);
   // The revision is taken from the write itself (RETURNING). A separate SELECT could
   // observe a later write from another device and hand this client a revision whose
   // content it has never seen, which would let its next CAS write erase that change.
@@ -451,7 +466,7 @@ async function saveAccountState(env, identity, accountId, incoming) {
        WHERE account_state.revision = ?
        RETURNING revision`
     ).bind(
-      accountId, JSON.stringify(incoming.envelope), incoming.schemaVersion, now,
+      accountId, stateJson, incoming.schemaVersion, now,
       incoming.expectedRevision, accountId, incoming.expectedRevision, incoming.expectedRevision
     ).first();
     if (!written || !Number.isSafeInteger(Number(written.revision))) {
@@ -468,37 +483,30 @@ async function saveAccountState(env, identity, accountId, incoming) {
          revision = account_state.revision + 1,
          updated_at = excluded.updated_at
        RETURNING revision`
-    ).bind(accountId, JSON.stringify(incoming.envelope), incoming.schemaVersion, now).first();
+    ).bind(accountId, stateJson, incoming.schemaVersion, now).first();
   }
   const newRevision = Number(written && written.revision || 1);
 
-  await env.DB.prepare('UPDATE accounts SET updated_at = ? WHERE account_id = ?').bind(now, accountId).run();
-
-  // Keep the legacy Telegram row current so old builds and rollback remain compatible.
-  const telegramIdentity = await env.DB.prepare(
-    "SELECT provider_user_id FROM account_identities WHERE account_id = ? AND provider = 'telegram' LIMIT 1"
-  ).bind(accountId).first();
-  if (telegramIdentity) {
-    const legacyDevice = await env.DB.prepare(
-      'SELECT device_id FROM student_services WHERE telegram_user_id = ? LIMIT 1'
-    ).bind(String(telegramIdentity.provider_user_id)).first();
-    const storedDeviceId = incoming.deviceId || String(legacyDevice && legacyDevice.device_id || '');
-    await env.DB.prepare(`
+  // Bookkeeping after a successful write, in one round trip and one transaction:
+  // the account timestamp and the legacy Telegram copy (student_services, kept so
+  // old builds and a rollback still see current data) change together or not at all.
+  // The legacy row is written only for accounts with a Telegram identity; an empty
+  // incoming deviceId keeps the device stored earlier.
+  await env.DB.batch([
+    env.DB.prepare('UPDATE accounts SET updated_at = ? WHERE account_id = ?').bind(now, accountId),
+    env.DB.prepare(`
       INSERT INTO student_services (telegram_user_id, service_json, schema_version, device_id, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+      SELECT provider_user_id, ?, ?, ?, ?
+      FROM account_identities
+      WHERE account_id = ? AND provider = 'telegram'
+      LIMIT 1
       ON CONFLICT(telegram_user_id) DO UPDATE SET
         service_json = excluded.service_json,
         schema_version = excluded.schema_version,
-        device_id = excluded.device_id,
+        device_id = CASE WHEN excluded.device_id <> '' THEN excluded.device_id ELSE student_services.device_id END,
         updated_at = excluded.updated_at
-    `).bind(
-      String(telegramIdentity.provider_user_id),
-      JSON.stringify(incoming.envelope),
-      incoming.schemaVersion,
-      storedDeviceId,
-      now
-    ).run();
-  }
+    `).bind(stateJson, incoming.schemaVersion, incoming.deviceId, now, accountId),
+  ]);
 
   return { updatedAt: now, revision: newRevision };
 }
@@ -814,7 +822,7 @@ export default {
         const linked = await env.DB.prepare(
           'SELECT provider FROM account_identities WHERE account_id = ? ORDER BY provider'
         ).bind(accountId).all();
-        const state = await unpackAccountState(env, accountId);
+        const state = await readAccountStateHead(env, accountId);
         return json(request, {
           ok: true,
           accountId,
@@ -880,7 +888,8 @@ export default {
       const payload = await readJsonBody(request, MAX_SYNC_REQUEST_BYTES);
       // Hydrate legacy Telegram data before accepting a write, so older clients cannot
       // accidentally replace an existing account envelope with an empty bootstrap state.
-      await unpackAccountState(env, accountId);
+      // Only the revision row is read here; the stored document itself is not needed.
+      await readAccountStateHead(env, accountId);
       const incoming = normalizeIncoming(payload);
       const result = await saveAccountState(env, identity, accountId, incoming);
       return json(request, {

@@ -30,9 +30,19 @@ function createStateDb(initialEnvelope) {
         },
         async run() {
           if (statement.startsWith('UPDATE accounts SET updated_at')) return { meta: { changes: 1 } };
+          // The legacy Telegram copy is written only for accounts with a Telegram
+          // identity; this fake account has none, so the statement changes nothing.
+          if (statement.startsWith('INSERT INTO student_services') && statement.includes("provider = 'telegram'")) {
+            return { meta: { changes: 0 } };
+          }
           throw new Error('Unexpected fake D1 run query: ' + statement);
         }
       };
+    },
+    async batch(statements) {
+      const results = [];
+      for (const stmt of statements) results.push(await stmt.run());
+      return results;
     }
   };
   return db;
