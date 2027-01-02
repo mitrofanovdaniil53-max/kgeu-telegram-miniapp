@@ -1,7 +1,7 @@
 /* Executed only in a local isolated document. Actual pure candidate renderer exports,
  * hard-coded synthetic records, NO old main runtime, SDK, proof or request. */
 'use strict';
-const q = new URLSearchParams(location.search), platform = q.get('p'), theme = q.get('t'), expected = Number(q.get('w'));
+const q = new URLSearchParams(location.search), platform = q.get('p'), theme = q.get('t'), expected = Number(q.get('w')), shot=q.get('shot');
 const R = window.UniRc2Renderer, Q = window.UNIPersonalRoutes, Shell = window.UniR4Shell;
 const results = [], day = '2027-01-02';
 let current = '';
@@ -122,6 +122,24 @@ function shellChecks(name,mode){
  // Only synthetic display labels, no class/style or layout mutation.
  document.getElementById('group-sub').textContent='SYNTHETIC_GROUP · Тестовый институт';
  document.getElementById('status-text').textContent='Синтетическое расписание проверено';
+ if(shot){
+  if(theme!=='light'||expected!==390||!['day','month','service','settings'].includes(shot))throw Error('invalid screenshot fixture');
+  if(shot==='month')await render('month',R.renderMonthGrid({year:2027,month:0,selectedDate:day,today:day,groupName:'SYNTHETIC_GROUP',instituteName:'Тестовый институт',getRaw,selectedBlock:R.renderDay({...ctx,compact:true})}),()=>{});
+  else if(shot==='service')await render('service','<div class="service-page uni-service-home uni-legacy-r4-surface">'+R.renderServiceStart({group:'SYNTHETIC_GROUP',subjectCount:1,totalPoints:2,goal:250})+Q.homeLists(data,day)+'</div>',()=>{});
+  else await render('day',R.renderDay(ctx),()=>{});
+  if(shot==='settings'){
+   // Synthetic-only visual evidence: open the actual candidate native dialog.
+   // No application click handler, account, storage or directory request runs.
+   const dlg=document.getElementById('group-modal'),label=document.getElementById('settings-current-group');
+   if(!(dlg instanceof HTMLDialogElement)||dlg.open)throw Error('settings visual dialog unavailable');
+   if(label)label.textContent='Тестовый институт · SYNTHETIC_GROUP';
+   dlg.showModal();
+   await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   if(!dlg.open||!shown(dlg))throw Error('settings visual dialog failed to open');
+  }
+  window.__qaShot={ready:true,mode:shot,layoutOk:results.every(r=>r.ok)};
+  return;
+ }
  // No SDK, no real or fake auth proof. Only this public-layer view context exists.
  check(!window.Telegram&&!window.vkBridge,'no native SDK');
  await render('day',R.renderDay(ctx),()=>{must('.uni-week-day',7);must('.uni-native-card',2);must('.uni-live-progress');box('.uni-week');grid('.uni-week',7);target('.uni-day-action',2,44,44);target('.uni-week-day',7,1,44);});
@@ -139,5 +157,5 @@ function shellChecks(name,mode){
  current='style'; const style=getComputedStyle(document.documentElement);
  check(style.getPropertyValue('--bg').trim().length>0,'candidate theme variable');
  check(style.getPropertyValue('--uni-acct').trim().length>0,'candidate visual token');
-}catch(e){check(false,'exception',{message:String(e).slice(0,240)});}
+}catch(e){check(false,'exception',{message:String(e).slice(0,240)});if(shot)window.__qaShot={ready:false,mode:shot};}
 window.__qa={platform,theme,expected,results};})();

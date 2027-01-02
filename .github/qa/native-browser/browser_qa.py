@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic renderer/layout QA only. Never executes native app bootstrap or SDKs."""
-import argparse, contextlib, hashlib, html, http.server, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
+import argparse, base64, struct, zlib, contextlib, hashlib, html, http.server, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
 from html.parser import HTMLParser
 
 SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes', 'uni-r4-winter', 'uni-r4-shell-mount')
@@ -9,6 +9,11 @@ APPROVED_PRIMARY={'tg':'d935b0212fa7980137fd2d139be713ddf2b2f1982e0e0767ccf64d62
 APPROVED_LAYERS={'uni-r4-approved-group':'ff5bb4c87cc606ec7e9534465914f3cde3bcf19f2a7bfae562abde4f947414db','uni-r4-personal-layer':'04caef455760a3f9fd5f0732dbf9bab717676791c646f7fbf6d4794213c60b0e','uni-r4-approved-appearance':'0ebe9da8b637a595dd0a3a5e8d6d28e6b10ea30a507778c49f7e51b9f8876949'}
 WIDTHS = (320,390,430,768,1440)
 THEMES = ('light','dark')
+SHOT_MODES=('day','month','service','settings')
+SHOT_WIDTH=390
+SHOT_HEIGHT=844
+SHOT_MAX_BYTES=300000
+SHOT_CHUNK=8000
 ROOT = pathlib.Path(__file__).resolve().parent
 DANGEROUS = re.compile(r'\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|importScripts|eval|Function|localStorage|sessionStorage)\b|document\s*\.\s*cookie|\bimport\s*\(')
 CSP = "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; frame-ancestors 'self'"
@@ -148,8 +153,13 @@ function next(){if(i>=combos.length){done();return}const [p,t,w]=combos[i++],fra
 next();""".replace('COMBOS',json.dumps(combos))
     return '<!doctype html><html><head><meta charset="utf-8"></head><body><div id="frames"></div><pre id="qa-result"></pre><script nonce="'+nonce+'">'+js+'</script></body></html>'
 
+def outer_shot(nonce,mode,platform):
+    # Representative viewport: actual iframe content, no full browser or profile.
+    js="""'use strict';const f=document.getElementById('shotframe');let deadline=Date.now()+15000;function poll(){try{const r=f.contentWindow.__qaShot;if(r){window.__shotReady=r;return}}catch(e){}if(Date.now()<deadline)setTimeout(poll,40);else window.__shotReady={ready:false}}f.addEventListener('load',poll);f.src=URL;""".replace('URL',json.dumps('/fixture?p='+platform+'&t=light&w=390&shot='+mode))
+    return '<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0"><iframe id="shotframe" width="390" height="844" title="Synthetic visual evidence" style="border:0;display:block"></iframe><script nonce="'+nonce+'">'+js+'</script></body></html>'
+
 @contextlib.contextmanager
-def serve(candidates):
+def serve(candidates,screenshot_platform=None):
     fixture=(ROOT/'browser_fixture.js').read_text(encoding='utf-8')
     nonce=secrets.token_urlsafe(24)
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -163,11 +173,16 @@ def serve(candidates):
             host='127.0.0.1:'+str(self.server.server_port)
             if self.headers.get('Host')!=host or u.fragment or (u.scheme or u.netloc) and (u.scheme!='http' or u.netloc!=host):self.send_error(403);return
             if u.path=='/' and not u.query: body=outer(nonce)
+            elif u.path=='/shot':
+                qs=urllib.parse.parse_qs(u.query)
+                if screenshot_platform not in ('tg','vk') or set(qs)!={'mode'} or len(qs['mode'])!=1 or qs['mode'][0] not in SHOT_MODES:self.send_error(404);return
+                body=outer_shot(nonce,qs['mode'][0],screenshot_platform)
             elif u.path=='/fixture':
                 qs=urllib.parse.parse_qs(u.query)
-                if set(qs)!={'p','t','w'} or any(len(v)!=1 for v in qs.values()):self.send_error(404);return
+                if set(qs) not in ({'p','t','w'},{'p','t','w','shot'}) or any(len(v)!=1 for v in qs.values()):self.send_error(404);return
                 p,t,w=(qs[k][0] for k in ('p','t','w'))
                 if p not in candidates or t not in THEMES or w not in map(str,WIDTHS):self.send_error(404);return
+                if 'shot' in qs and (p!=screenshot_platform or t!='light' or w!='390' or qs['shot'][0] not in SHOT_MODES):self.send_error(404);return
                 body=child(candidates[p],p,t,nonce,fixture)
             else: self.send_error(404);return
             b=body.encode('utf-8');self.send_response(200)
@@ -186,7 +201,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
 ERROR_CODES={'unknown error','session not created','invalid argument','invalid session id','timeout','script timeout','no such window','unknown command','unsupported operation','unexpected alert open','javascript error','unable to set cookie','element not interactable','stale element reference','no such element'}
 NET_ERRORS={'ERR_NAME_NOT_RESOLVED','ERR_PROXY_CONNECTION_FAILED','ERR_CONNECTION_REFUSED','ERR_TUNNEL_CONNECTION_FAILED','ERR_BLOCKED_BY_CLIENT','ERR_INVALID_URL','ERR_UNSAFE_PORT','ERR_CONNECTION_RESET','ERR_TIMED_OUT','ERR_NETWORK_CHANGED','ERR_ADDRESS_UNREACHABLE','ERR_ABORTED','ERR_INVALID_RESPONSE','ERR_HTTP_RESPONSE_CODE_FAILURE','ERR_INTERNET_DISCONNECTED','ERR_CONNECTION_CLOSED','ERR_PROXY_AUTH_UNSUPPORTED','ERR_NO_SUPPORTED_PROXIES','ERR_CONNECTION_FAILED','ERR_PROXY_CERTIFICATE_INVALID'}
-STAGES={'webdriver','status','session','navigate','execute','delete'}
+STAGES={'webdriver','status','session','navigate','execute','delete','screenshot','find-element'}
 def safe_driver_error(body):
     """Expose only allowlisted W3C error category and Chromium net error token.
     Never echo paths, URLs, session identifiers, stacks or free-form messages."""
@@ -206,7 +221,9 @@ def request(base,path,method='GET',data=None,stage='webdriver'):
     payload=json.dumps(data).encode() if data is not None else None
     r=urllib.request.Request(base+path,data=payload,method=method,headers={'Content-Type':'application/json'})
     try:
-        with opener.open(r,timeout=35) as res:result=json.load(res)
+        with opener.open(r,timeout=35) as res:
+            if stage=='screenshot':result=json.loads(res.read(2_000_000))
+            else:result=json.load(res)
     except urllib.error.HTTPError as e:
         detail='unclassified'
         try:detail=safe_driver_error(e.read(32768))
@@ -237,7 +254,58 @@ def chrome_args(url):
     origin=fixture_origin(url)
     return ['--headless=new','--disable-background-networking','--disable-component-update','--disable-sync','--disable-default-apps','--no-first-run','--no-default-browser-check','--proxy-server='+origin,'--proxy-bypass-list=127.0.0.1;localhost','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--window-size=1600,1000','--disable-dev-shm-usage']
 
-def driver_run(url):
+def validate_png(value):
+    if not isinstance(value,str) or len(value)>4*((SHOT_MAX_BYTES+2)//3):raise ValueError('screenshot exceeds bounded PNG limit')
+    raw=base64.b64decode(value,validate=True)
+    if len(raw)<33 or len(raw)>SHOT_MAX_BYTES or raw[:8]!=b'\x89PNG\r\n\x1a\n' or raw[12:16]!=b'IHDR':raise ValueError('invalid synthetic PNG')
+    w,h=struct.unpack('>II',raw[16:24])
+    if (w,h) not in {(SHOT_WIDTH*n,SHOT_HEIGHT*n) for n in (1,2,3)}:raise ValueError('screenshot is not exact fixture viewport')
+    if raw[24]!=8 or raw[25] not in (2,6):raise ValueError('unsupported PNG screenshot format')
+    # Verify CRCs and strip ancillary metadata (text, paths, color profile etc.).
+    # Only compressed pixel samples and essential RGB(A) PNG chunks reach stdout.
+    pos=8;clean=[raw[:8]];seen=[];ended=False
+    while pos+12<=len(raw):
+        n=struct.unpack('>I',raw[pos:pos+4])[0];end=pos+12+n
+        if n>SHOT_MAX_BYTES or end>len(raw):raise ValueError('invalid PNG chunk length')
+        typ=raw[pos+4:pos+8];payload=raw[pos+8:pos+8+n]
+        if zlib.crc32(typ+payload)&0xffffffff!=struct.unpack('>I',raw[end-4:end])[0]:raise ValueError('invalid PNG CRC')
+        if typ in (b'IHDR',b'IDAT',b'IEND'):clean.append(raw[pos:end]);seen.append(typ)
+        elif not typ or not 97<=typ[0]<=122:raise ValueError('unexpected critical PNG chunk')
+        pos=end
+        if typ==b'IEND':ended=True;break
+    if not ended or pos!=len(raw) or seen[0]!=b'IHDR' or seen[-1]!=b'IEND' or seen.count(b'IHDR')!=1 or seen.count(b'IEND')!=1 or b'IDAT' not in seen:raise ValueError('incomplete PNG screenshot')
+    return b''.join(clean),w,h
+
+def capture_shots(base,route,url,platform):
+    ok=True
+    for mode in SHOT_MODES:
+        try:
+            target=url+'shot?mode='+mode
+            request(base,route+'/url','POST',{'url':target},stage='navigate')
+            deadline=time.monotonic()+25
+            while time.monotonic()<deadline:
+                d=request(base,route+'/execute/sync','POST',{'script':"return {root:location.href===arguments[0]&&!!document.getElementById('shotframe'),shot:window.__shotReady||null}",'args':[target]},stage='execute')
+                if not isinstance(d,dict) or d.get('root') is not True:raise RuntimeError('screenshot fixture root mismatch')
+                if d.get('shot') is not None:break
+                time.sleep(.15)
+            else:raise TimeoutError('screenshot fixture incomplete')
+            shot=d['shot']
+            if not isinstance(shot,dict) or shot.get('ready') is not True or shot.get('mode')!=mode:raise RuntimeError('screenshot fixture not ready')
+            el=request(base,route+'/element','POST',{'using':'css selector','value':'#shotframe'},stage='find-element')
+            ident=el.get('element-6066-11e4-a52e-4f735466cecf') if isinstance(el,dict) else None
+            if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,256}',ident):raise RuntimeError('invalid screenshot element')
+            png=request(base,route+'/element/'+ident+'/screenshot',stage='screenshot')
+            raw,w,h=validate_png(png);canonical=base64.b64encode(raw).decode()
+            parts=[canonical[i:i+SHOT_CHUNK] for i in range(0,len(canonical),SHOT_CHUNK)]
+            print('UNI_QA_SHOT_META',platform,mode,w,h,len(raw),hashlib.sha256(raw).hexdigest(),'layout_ok',shot.get('layoutOk') is True,'parts',len(parts))
+            for i,part in enumerate(parts,1):print('UNI_QA_SHOT_PNG',platform,mode,f'{i}/{len(parts)}',part)
+        except Exception as e:
+            # Do not echo raw exception from screenshot, potential path/URL.
+            detail=str(e) if isinstance(e,RuntimeError) and str(e).startswith('WebDriver ') else type(e).__name__
+            print('UNI_QA_SHOT_FAIL',platform,mode,detail);ok=False
+    return ok
+
+def driver_run(url,screenshot_platform=None):
     preflight(url)
     driver=shutil.which('chromedriver')
     if not driver and os.getenv('CHROMEWEBDRIVER'):driver=str(pathlib.Path(os.environ['CHROMEWEBDRIVER'])/'chromedriver')
@@ -264,7 +332,9 @@ def driver_run(url):
             result=request(base,route+'/execute/sync','POST',{'script':"return {root:location.href===arguments[0]&&!!document.getElementById('qa-result'),ready:document.readyState,report:window.__qaReport||null}",'args':[url]},stage='execute')
             if not isinstance(result,dict):raise RuntimeError('invalid browser poll')
             if result.get('root') is not True and result.get('ready')!='loading':raise RuntimeError('browser did not load expected loopback fixture root')
-            if result.get('root') is True and result.get('report') is not None:return result['report']
+            if result.get('root') is True and result.get('report') is not None:
+                shots_ok=capture_shots(base,route,url,screenshot_platform) if screenshot_platform else True
+                return result['report'],shots_ok
             time.sleep(.2)
         raise TimeoutError('synthetic browser report missing')
     finally:
@@ -298,7 +368,9 @@ def main():
     parser.add_argument('--root',type=pathlib.Path,default=pathlib.Path('.'))
     parser.add_argument('--v2-zip',type=pathlib.Path,help='local-only verified private QA input; never used in CI')
     mode=parser.add_mutually_exclusive_group(required=True);mode.add_argument('--driver',action='store_true');mode.add_argument('--local-dump',action='store_true');mode.add_argument('--static',action='store_true')
+    parser.add_argument('--screenshots',choices=('tg','vk'),help='explicit synthetic 390px light PNG evidence in stdout; no artifact uploads')
     a=parser.parse_args()
+    if a.screenshots and not a.driver:raise SystemExit('screenshots require driver mode')
     if a.v2_zip:
         if a.driver:raise SystemExit('private zip prohibited in CI driver mode')
         actual=hashlib.sha256(a.v2_zip.read_bytes()).hexdigest()
@@ -309,7 +381,8 @@ def main():
     if any(c.platform!=p for p,c in candidates.items()):raise SystemExit('provider root mismatch')
     for p,c in candidates.items():print(p,'source SHA256',hashlib.sha256(blobs[p]).hexdigest(),'styles',len(c.styles),'renderer blocks',len(c.scripts))
     if a.static:return
-    with serve(candidates) as url: report=driver_run(url) if a.driver else dump_run(url)
+    with serve(candidates,a.screenshots) as url:
+        report,shots_ok=driver_run(url,a.screenshots) if a.driver else (dump_run(url),True)
     expected={(p,t,w) for p in ('tg','vk') for t in THEMES for w in WIDTHS}
     received={(r['platform'],r['theme'],r['expected']) for r in report}
     if received!=expected or len(report)!=len(expected):raise SystemExit('missing/duplicate fixture configurations')
@@ -322,5 +395,5 @@ def main():
             if c.get('ok') is not True:failures.append((r['platform'],r['theme'],r['expected'],c.get('screen'),c.get('check'),c.get('details')))
     for failure in failures[:60]:print('FAIL',json.dumps(failure,ensure_ascii=False))
     print('Configurations:',len(report),'checks:',total,'failures:',len(failures),'mode:','driver' if a.driver else 'local dump')
-    if failures:raise SystemExit(1)
+    if failures or not shots_ok:raise SystemExit(1)
 if __name__=='__main__':main()
