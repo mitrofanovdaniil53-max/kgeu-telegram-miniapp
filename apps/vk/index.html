@@ -5934,6 +5934,18 @@ html #tabs.tabs.uni-pill-ready.uni-legacy-r4-surface .tab.active,html.uni-season
 html.tg-dark .uni-legacy-r4-surface .uni-type .uni-replacement,html.vk-dark .uni-legacy-r4-surface .uni-type .uni-replacement{background:#431407;color:#fed7aa}
 @media(max-width:350px){.schedule-shell.uni-legacy-r4-surface > #app:has(.uni-month){margin-inline:-8px;padding-inline:8px;width:auto;min-width:0;box-sizing:border-box;}}
 html .service-page:not(.uni-service-home) .uni-first-entry .service-btn.uni-first-choice:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){min-height:72px;box-sizing:border-box;height:auto;}
+
+html.uni-rc2 #uni-vk-sync-port{display:grid;gap:8px;min-width:0;margin:8px 0 0}
+html.uni-rc2 #uni-vk-sync-port[hidden]{display:none!important}
+html.uni-rc2 #uni-vk-sync-port .service-card{min-width:0;margin:0;padding:12px;border:1px solid var(--uni-bd);border-radius:18px;background:var(--uni-cg);box-shadow:var(--uni-sh);color:var(--uni-tx)}
+html.uni-rc2 #uni-vk-sync-port .uni-vk-sync-state h2{margin:0 0 4px;font:700 15px/20px Inter,system-ui,sans-serif}
+html.uni-rc2 #uni-vk-sync-port .mini-note{color:var(--uni-mu);overflow-wrap:anywhere}
+html.uni-rc2 #uni-vk-sync-port #shared-sync-feedback:empty{display:none}
+html.uni-rc2 #uni-vk-sync-port .uni-vk-sync-extra>summary{min-height:44px;display:list-item;padding:6px 0;box-sizing:border-box;font:650 15px/21px Inter,system-ui,sans-serif;cursor:pointer;overflow-wrap:anywhere}
+html.uni-rc2 #uni-vk-sync-port .settings-section{min-width:0;margin:8px 0 0;padding:8px 0 0;border-top:1px solid var(--uni-bd)}
+html.uni-rc2 #uni-vk-sync-port :is(input,button,select){min-height:44px;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
+html.uni-rc2 #uni-vk-sync-attention{color:var(--uni-ed);font-weight:650}
+html.uni-rc2 #uni-vk-sync-attention[hidden]{display:none!important}
 </style>
 <!-- Canonical R4 personal stylesheet is above, with native .open compatibility -->
 </head>
@@ -5969,6 +5981,34 @@ html .service-page:not(.uni-service-home) .uni-first-entry .service-btn.uni-firs
   </div>
   <div class="schedule-shell uni-legacy-r4-surface">
     <main id="app"><div class="loading">Загружаем расписание…</div></main>
+    <aside id="uni-vk-sync-port" class="uni-legacy-r4-surface" hidden aria-label="Подключение аккаунта и расширенные действия">
+      <section class="service-card uni-vk-sync-state"><h2>Подключение аккаунта</h2>
+      <div id="shared-sync-status" class="mini-note" role="status">Проверяю подключение…</div>
+      <div id="shared-sync-feedback" class="mini-note" role="status"></div>
+      </section>
+      <details id="uni-vk-sync-extra" class="service-card uni-vk-sync-extra">
+        <summary>Дополнительные действия и разрешение конфликтов</summary>
+    <div class="settings-section" id="shared-sync-section">
+      <div class="settings-section-title">Общий аккаунт Telegram ↔ VK</div>
+      <div class="mini-note">Привяжи Telegram, чтобы заметки и поддерживаемые личные данные были доступны на обеих платформах и устройствах.</div>
+      <label class="field-label" for="shared-link-code">Код привязки из Telegram</label>
+      <input class="field" id="shared-link-code" maxlength="8" autocomplete="one-time-code" autocapitalize="characters" placeholder="Например, 8F3KQ2WM">
+      <button type="button" class="primary-btn" id="shared-link-submit">Привязать аккаунт</button>
+      <div class="mini-note" id="shared-link-state">Проверяю, связаны ли аккаунты…</div>
+      <button type="button" class="system-theme-btn" id="shared-sync-now">Синхронизировать сейчас</button>
+      <button type="button" class="system-theme-btn" id="shared-merge-both">Объединить записи VK и Telegram</button>
+      <button type="button" class="system-theme-btn" id="shared-force-push">Оставить локальную версию VK</button>
+      <button type="button" class="system-theme-btn" id="shared-force-pull">Заменить локальную версией из облака</button>
+      <div class="mini-note">Кнопки выбора версии нужны только при конфликте; перед заменой локальная или облачная копия будет сохранена.</div>
+    </div>
+
+    <div class="settings-section" id="shared-service-section">
+      <div class="settings-section-title">Мой сервис из Telegram</div>
+      <div class="mini-note">Общие задачи, дедлайны, события и баллы ЖБС можно просматривать и редактировать здесь. Подтверждающие файлы к записям ЖБС пока добавляются в Telegram.</div>
+      <div id="shared-service-view" aria-live="polite"></div>
+    </div>
+      </details>
+    </aside>
   </div>
   
 <div class="kgeu-footer uni-legacy-r4-surface">
@@ -6047,31 +6087,11 @@ html .service-page:not(.uni-service-home) .uni-first-entry .service-btn.uni-firs
 <div class="settings-section"><div class="settings-section-title">Расписание</div><div hidden><label class="switch-row"><span>Показывать преподавателей</span><input type="checkbox" id="show-teachers-setting" checked><span class="fake-switch"></span></label></div><div hidden><label class="switch-row"><span>Показывать аудитории</span><input type="checkbox" id="show-rooms-setting" checked><span class="fake-switch"></span></label></div><div class="uni-r7-settings-card"><label class="switch-row"><span>Показывать тип занятия</span><input type="checkbox" id="show-types-setting" data-display-pref="showTypes" checked><span class="fake-switch"></span></label><label class="switch-row"><span>Показывать перерывы</span><input type="checkbox" id="show-breaks-setting" data-display-pref="showBreaks" checked><span class="fake-switch"></span></label><label class="switch-row"><span>Автообновление</span><input type="checkbox" id="auto-refresh-setting" checked><span class="fake-switch"></span></label></div><p id="appearance-status" class="mini-note" role="status"></p></div>
 
 
-    <div class="settings-section" id="shared-sync-section">
-      <div class="settings-section-title">Общий аккаунт Telegram ↔ VK</div>
-      <div class="mini-note">Привяжи Telegram, чтобы заметки и поддерживаемые личные данные были доступны на обеих платформах и устройствах.</div>
-      <div id="shared-sync-status" class="mini-note" role="status">Проверяю подключение…</div>
-      <label class="field-label" for="shared-link-code">Код привязки из Telegram</label>
-      <input class="field" id="shared-link-code" maxlength="8" autocomplete="one-time-code" autocapitalize="characters" placeholder="Например, 8F3KQ2WM">
-      <button type="button" class="primary-btn" id="shared-link-submit">Привязать аккаунт</button>
-      <div class="mini-note" id="shared-link-state">Проверяю, связаны ли аккаунты…</div>
-      <button type="button" class="system-theme-btn" id="shared-sync-now">Синхронизировать сейчас</button>
-      <button type="button" class="system-theme-btn" id="shared-merge-both">Объединить записи VK и Telegram</button>
-      <button type="button" class="system-theme-btn" id="shared-force-push">Оставить локальную версию VK</button>
-      <button type="button" class="system-theme-btn" id="shared-force-pull">Заменить локальную версией из облака</button>
-      <div class="mini-note">Кнопки выбора версии нужны только при конфликте; перед заменой локальная или облачная копия будет сохранена.</div>
-      <div id="shared-sync-feedback" class="mini-note" role="status"></div>
-    </div>
-
-    <div class="settings-section" id="shared-service-section">
-      <div class="settings-section-title">Мой сервис из Telegram</div>
-      <div class="mini-note">Общие задачи, дедлайны, события и баллы ЖБС можно просматривать и редактировать здесь. Подтверждающие файлы к записям ЖБС пока добавляются в Telegram.</div>
-      <div id="shared-service-view" aria-live="polite"></div>
-    </div>
+    <!-- Existing VK account/merge/service controls are parked in the actual sync page host; node IDs and handlers are retained. -->
     <div class="settings-section service-settings-links">
       <div class="settings-section-title">Сервис и данные</div>
       <div class="uni-r7-settings-card"><button type="button" class="setting-navigation-row" data-open-service-view="profile"><span><strong>Профиль</strong><small>Платформа и группа для просмотра</small></span><span aria-hidden="true">›</span></button></div>
-      <div class="uni-r7-settings-card"><button type="button" class="setting-navigation-row" data-open-service-view="sync"><span><strong><svg class="uni-sync-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7 17H6a4 4 0 0 1-.7-7.9 6.5 6.5 0 0 1 12.6-1.6A4.8 4.8 0 0 1 19 17h-2"/><path d="M9 14l3-3 3 3M12 11v9"/></svg>Синхронизация</strong><small>Облачная копия и связь Telegram ↔ VK</small></span><svg class="uni-sync-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg></button>
+      <div class="uni-r7-settings-card"><button type="button" class="setting-navigation-row" data-open-service-view="sync"><span><strong><svg class="uni-sync-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7 17H6a4 4 0 0 1-.7-7.9 6.5 6.5 0 0 1 12.6-1.6A4.8 4.8 0 0 1 19 17h-2"/><path d="M9 14l3-3 3 3M12 11v9"/></svg>Синхронизация</strong><small>Облачная копия и связь Telegram ↔ VK</small><small id="uni-vk-sync-attention" hidden>Требуется решить конфликт синхронизации</small></span><svg class="uni-sync-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg></button>
       <button type="button" class="setting-navigation-row" data-open-service-view="data"><span><strong>Данные и резервная копия</strong><small>Экспорт и восстановление данных</small></span><span aria-hidden="true">›</span></button></div>
     </div>
 
@@ -6244,6 +6264,18 @@ html .service-page:not(.uni-service-home) .uni-first-entry .service-btn.uni-firs
 
  return {renderFirstEntry,emptyMessage,countPairs,renderDay,renderMonthGrid,renderTeachers,bindTeachers,renderTeacherDetail,teacherMatches,renderServiceStart,dateShift,weekDates,esc,card};
 });
+</script>
+<script id="uni-r4-editor-markup">'use strict';
+(function(root){
+function render(kind,subject,day,vk,note,esc){
+ if(!['task','deadline','event','note','custom-note'].includes(kind)||typeof esc!=='function'||!/^\d{4}-\d{2}-\d{2}$/.test(String(day)))return '';
+ const R={esc},isNote=kind==='note'||kind==='custom-note';
+    const title=({'task':'Новая задача','deadline':'Новый дедлайн','event':'Новое событие','note':'Заметка · '+R.esc(subject),'custom-note':'Новая заметка'})[kind]||'Личный сервис';
+    const optional=vk?'<details><summary>Дополнительно</summary><label>Предмет<input id="p-field" maxlength="180" name="subject"></label><label>Комментарий<textarea id="p-event-note" maxlength="1000" name="note"></textarea></label></details>':'';
+    return '<form class="personal-editor"><h2 id="p-form-title">'+title+'</h2>'+(isNote?((kind==='custom-note'?'<label>Предмет<input id="p-note-subject" name="subject" maxlength="180" required placeholder="Название предмета"></label>':'')+'<label>Заметка<textarea id="p-note" name="note" maxlength="'+(vk?'5000':'5000')+'">'+(kind==='note'?R.esc(note):'')+'</textarea></label>'):'<label>Название<input id="p-title" name="title" maxlength="'+(vk?'180':'500')+'" required></label><label>Дата<input id="p-date" name="date" type="date" '+(kind==='task'?'':'required value="'+day+'"')+'></label>'+(kind==='event'?'<label>Баллы<input id="p-points" name="points" type="number" min="0" max="1000000" step="1" value="10"></label>'+optional:'<label>Предмет<input id="p-field" name="subject" maxlength="'+(vk?'180':'500')+'"></label><label>Комментарий<textarea id="p-note" name="note" maxlength="'+(vk?'1000':'4000')+'"></textarea></label>'))+'<p role="status" id="p-form-msg"></p><div class="service-actions"><button type="button" class="service-btn" data-p-action="cancel">Отмена</button><button type="submit" class="service-btn primary">Сохранить</button></div></form>';
+}
+root.UniR4EditorMarkup=Object.freeze({render});
+})(window);
 </script>
 <script id="uni-r4-shell-mount">'use strict';
 (function(root){
@@ -7577,7 +7609,8 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
     }
 
     if(!modal.open&&!modal.hasAttribute('open')){
-      if(typeof modal.showModal==='function'){modal.showModal();}
+      modal.setAttribute('aria-hidden','false');
+      if(typeof modal.showModal==='function'){try{modal.showModal();modal.querySelector('#group-close')?.focus?.({preventScroll:true});}catch(_){modal.setAttribute('aria-hidden','true');return;}}
       else{
         modal.__uniFallbackFocus=document.activeElement;
         if(!modal.querySelector('.modal-backdrop')){const b=document.createElement('div');b.className='modal-backdrop';b.setAttribute('data-close-modal','1');modal.prepend(b);}
@@ -7819,6 +7852,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
   updateNetworkState();
 
   function bindEvents() {
+    uniR4VkSyncDock(true);
     __uniPublicDock();
     document.querySelectorAll('.t-link[data-tid]').forEach(function (el) {
       el.addEventListener('click', function (e) {
@@ -8519,8 +8553,8 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
       h=h.replace(cur[0],()=>old[0]).replace('for="'+newId+'"','for="'+oldId+'"');
     }
     if(panel==='social'){
-      // Exact old attachment behavior: no extra chooser, upload, auto-read or clear.
-      h=h.replace(/<p id="p-social-file-status"[^>]*>[^<]*<\/p><button[^>]*data-p-action="attachment-clear"[^>]*>[^<]*<\/button>/,'');
+      // Keep approved status/clear controls. The original picker is preserved; no file content is read until explicit save.
+      h=h.replace('id="p-social-file-status"','id="social-file-status"').replace('data-p-action="attachment-clear"','data-service-action="attachment-clear"');
       const explanation=oldMarkup.match(/data-hostel-panel="social"><h3>[^<]*<\/h3>(<p>[\s\S]*?<\/p>)/);
       if(!explanation||h.includes('data-p-action="attachment-clear"'))return oldMarkup;
       h=h.replace(/<p>Фиксируй мероприятие,[\s\S]*?<\/p>/,()=>explanation[1]);
@@ -8603,13 +8637,14 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
     else uniR4ReminderBusy();
   }
   async function uniR4ReminderRefresh(){
-    if(!uniR4ReminderActive()||!uniR4ReminderUnknown||uniR4ReminderWrite||uniR4ReminderRefreshing)return;
+    if(!uniR4ReminderActive()||uniR4ReminderWrite||uniR4ReminderRefreshing)return;
+    const needsReview=uniR4ReminderUnknown;
     const loading=UNI_R4_VK?vkPersonalRemindersState==='loading':telegramRemindersLoading;
     if(loading)return;
     uniR4ReminderRefreshing=true;uniR4ReminderReview=false;uniR4ReminderBusy();
     try{
-      if(UNI_R4_VK)await serviceLoadVkPersonalReminders(false,true);
-      else {telegramRemindersLoaded=false;await serviceLoadTelegramReminders(true);}
+      if(UNI_R4_VK)await serviceLoadVkPersonalReminders(false,needsReview);
+      else {telegramRemindersLoaded=false;await serviceLoadTelegramReminders(needsReview);}
     }finally{
       uniR4ReminderRefreshing=false;
       if(uniR4ReminderActive()){document.getElementById('app').innerHTML=serviceRenderReminders();serviceBind();}
@@ -8628,31 +8663,52 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
   }
   function uniR4ReminderBusy(){
     if(!uniR4ReminderActive())return;
-    const busy=uniR4ReminderUnknown||uniR4ReminderWrite||(UNI_R4_VK?vkPersonalRemindersState==='loading':telegramRemindersLoading);
+    const busy=uniR4ReminderUnknown||uniR4ReminderWrite||uniR4ReminderRefreshing||(UNI_R4_VK?vkPersonalRemindersState==='loading':telegramRemindersLoading);
     const add=document.querySelector(UNI_R4_VK?'[data-vk-personal-reminder-form] button[type="submit"]':'[data-reminder-add]');
     if(add)add.disabled=busy;
     document.querySelectorAll(UNI_R4_VK?'[data-vk-reminder-delete]':'[data-reminder-delete]').forEach(b=>b.disabled=busy);
     const refresh=document.querySelector('[data-r4-reminder-refresh]'),review=document.querySelector('[data-r4-reminder-review]');
-    if(refresh)refresh.disabled=uniR4ReminderRefreshing||uniR4ReminderWrite;
+    if(refresh)refresh.disabled=uniR4ReminderRefreshing||uniR4ReminderWrite||(UNI_R4_VK?vkPersonalRemindersState==='loading':telegramRemindersLoading);
     if(review)review.disabled=uniR4ReminderRefreshing||!uniR4ReminderReview||uniR4ReminderWrite;
   }
   function uniR4RemindersLayer(oldMarkup){
-    if(uniR4ReminderUnknown&&uniR4ReminderScope!==null&&!uniR4ReminderCurrentScope())oldMarkup=serviceRenderRemindersLegacy();
-    const sections=[...oldMarkup.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/g)].map(x=>x[0]);
-    if(sections.length!==4)return oldMarkup;
-    const separated=s=>s.replace(/class="service-reminder-row"/g,'class="personal-item personal-reminder-item service-reminder-row"')
-      .replace(/class="service-list"/g,'class="personal-separated-list"');
-    let body;
-    if(UNI_R4_VK){
-      const personal=sections[3],parts=personal.match(/^(<section class="service-card">)(<div class="service-section-title"><h2>[^<]*<\/h2><span class="service-pill">[^<]*<\/span><\/div>)(<p>[\s\S]*?<\/p>)(<form class="service-form" data-vk-personal-reminder-form>[\s\S]*?<\/form>)(<div class="service-list" style="margin-top:12px">[\s\S]*?<\/div>)<\/section>$/);
-      if(!parts)return oldMarkup;
-      body=sections[0]+sections[1]+parts[1]+'<div class="service-section-title"><h2>Новое напоминание</h2></div>'+parts[3]+parts[4]+'</section>'
-        +'<section class="personal-reminder-section">'+parts[2]+separated(parts[5])+'</section>'+separated(sections[2]);
+    if(uniR4ReminderUnknown&&uniR4ReminderScope!==null)uniR4ReminderCurrentScope();
+    // Any fall back must preserve unknown acknowledgement recovery controls,
+    // and render only the current provider list after the scope check.
+    const fallback=()=>{
+      let h=serviceRenderRemindersLegacy();
+      if(!uniR4ReminderUnknown)return h;
+      const fence='<section class="service-card" role="status"><h2>Результат не подтверждён</h2><p>'+(uniR4ReminderReview?'Список обновлён. Проверь его перед новым действием.':'Предыдущая операция могла выполниться. Не отправляй её повторно, пока не проверишь список.')+'</p><div class="service-actions"><button type="button" class="service-btn" data-r4-reminder-refresh>Обновить список</button>'+(uniR4ReminderReview?'<button type="button" class="service-btn primary" data-r4-reminder-review>Список проверен</button>':'')+'</div></section>';
+      return h.replace('<div class="service-page">',()=>'<div class="service-page uni-legacy-r4-surface">'+fence);
+    };
+    const Q=window.UNIPersonalRoutes,R=window.UniRc2Renderer;if(!Q||!R)return fallback();
+    const vk=UNI_R4_VK,today=vk?serviceMoscowTodayKey():Q.reminderDefault(Date.now()-3600000).date,loading=vk?vkPersonalRemindersState==='loading':telegramRemindersLoading,error=vk?vkPersonalRemindersError:telegramRemindersError;
+    const loaded=vk?vkPersonalRemindersState==='ready':telegramRemindersLoaded&&!error;
+    const state=loading?'loading':error?'error':loaded?'ready':'idle',rows=vk?vkPersonalReminders:telegramReminders,pending=uniR4ReminderUnknown||uniR4ReminderWrite||uniR4ReminderRefreshing;
+    const draft=vk?{title:'',note:'',date:serviceMoscowTodayKey(),time:''}:Q.reminderDefault();
+    let body=Q.reminders(serviceData,today,{platform:vk?'vk':'tg',state,rows,pending,draft,legacyFeatures:true,message:error||(loading?'Загрузка…':loaded?'Список получен.':'Список пока не подтверждён.')},vk);
+    body=body.replace('<div class="service-page">','<div class="service-page uni-legacy-r4-surface">')
+      .replace('data-p-action="home"','data-service-action="service-home"').replace('data-p-action="calendar"','data-service-action="calendar"')
+      .replace('data-p-action="reminder-refresh"','data-r4-reminder-refresh').replace('data-p-action="reminder-preference"','data-reminders-toggle').replace('data-p-action="legacy-notification-permission"','data-service-action="request-notifications"');
+    if(vk){
+      body=body.replace(/<div class="service-form">([\s\S]*?)<\/div><\/section>/,(_,inner)=>'<form class="service-form" data-vk-personal-reminder-form>'+inner.replace(/id="p-reminder-(title|date|time|note)"/g,(_,k)=>'id="p-reminder-'+k+'" name="'+k+'"').replace('type="button" class="service-btn primary" data-p-action="reminder-create"','type="submit" class="service-btn primary"')+'</form></section>')
+        .replace(/data-p-reminder-delete="([^"]*)"/g,'data-vk-reminder-delete="$1"');
     }else{
-      body=sections[0]+sections[1]+separated(sections[2].replace('<section class="service-card">','<section class="personal-reminder-section">'))+separated(sections[3]);
+      body=body.replace(/(id|for)="p-reminder-(title|date|time|note)"/g,(_,a,k)=>a+'="telegram-reminder-'+k+'"')
+        .replace('data-p-action="reminder-create"','data-reminder-add').replace(/data-p-reminder-delete="([^"]*)"/g,'data-reminder-delete="$1"')
+        .replace('<section class="personal-reminder-section">','<section class="personal-reminder-section" data-telegram-reminders>');
     }
-    const status=uniR4ReminderUnknown?'<section class="service-card" role="status"><h2>Результат не подтверждён</h2><p>'+(uniR4ReminderReview?'Список обновлён. Проверь его перед новым действием.':'Предыдущая операция могла выполниться. Не отправляй её повторно, пока не проверишь список.')+'</p><div class="service-actions"><button type="button" class="service-btn" data-r4-reminder-refresh>Обновить список</button>'+(uniR4ReminderReview?'<button type="button" class="service-btn primary" data-r4-reminder-review>Список проверен</button>':'')+'</div></section>':'';
-    return '<div class="service-page uni-legacy-r4-surface">'+status+body+'</div>';
+    // Old behavior allows a new explicit create if initial list failed, but not during unknown write/review.
+    if(!pending&&!loading&&state==='error')body=body.replace(/<(form|div) class="service-form"[^>]*>[\s\S]*?<\/\1><\/section>/,f=>f.replace(/\sdisabled(?=[\s>])/g,''));
+    // Preserve legacy agenda ordering and labels within the exact approved separated row markup.
+    const items=serviceReminderItems(),agenda=items.map(x=>'<div class="personal-item personal-reminder-item"><div class="service-row-main"><div class="service-row-title">'+R.esc(x.title)+'</div><div class="service-row-meta">'+R.esc(x.meta+' · '+x.date.split('-').reverse().join('.'))+'</div></div><span class="service-status '+(x.days===0?'today':'upcoming')+'">'+(x.days===0?'Сегодня':x.days===1?'Завтра':'Через '+x.days+' дн.')+'</span></div>').join('')||'<div class="service-calendar-empty">На ближайшие 7 дней ничего нет.</div>';
+    const target=/<section><div class="service-section-title"><h2>Ближайшие 7 дней<\/h2>[\s\S]*?<\/section><\/div>$/;
+    if(!target.test(body))return fallback();
+    body=body.replace(target,()=>'<section><div class="service-section-title"><h2>Ближайшие 7 дней</h2><span class="service-pill">'+items.length+'</span></div><div class="personal-separated-list">'+agenda+'</div></section></div>');
+    const fence=uniR4ReminderUnknown?'<section class="service-card" role="status"><h2>Результат не подтверждён</h2><p>'+(uniR4ReminderReview?'Список обновлён. Проверь его перед новым действием.':'Предыдущая операция могла выполниться. Не отправляй её повторно, пока не проверишь список.')+'</p><div class="service-actions">'+(uniR4ReminderReview?'<button type="button" class="service-btn primary" data-r4-reminder-review>Список проверен</button>':'')+'</div></section>':'';
+    const hasAttr=name=>{const tags=body.match(/<[A-Za-z][^<>]*>/g)||[];return tags.some(x=>{const attrs=x.matchAll(/\s([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g);return Array.from(attrs,a=>a[1]).includes(name);});};
+    if(hasAttr('data-p-action')||hasAttr('data-p-reminder-delete')||!hasAttr(vk?'data-vk-personal-reminder-form':'data-telegram-reminders'))return fallback();
+    return body.replace('<div class="service-page uni-legacy-r4-surface">','<div class="service-page uni-legacy-r4-surface">'+fence);
   }
   function uniR4LegacyServiceLayer(markup){
     if(typeof markup!=='string')return markup;
@@ -8729,6 +8785,54 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
     if(target!=='task'&&target!=='deadline')return;
     const section=document.getElementById('p-study-'+target);
     if(section){section.focus?.({preventScroll:true});section.scrollIntoView?.({block:'start',behavior:'auto'});}
+  }
+  function uniR4OpenEditor(kind,subject,commit){
+    // Native dialog is the approved R4 editor. Keep the existing platform form/prompt as fallback only.
+    if(!document.createElement||!document.body||!['task','deadline','event','note','custom-note'].includes(kind))return false;
+    if(document.getElementById('uni-r4-personal-editor'))return true;
+    const m=document.createElement('dialog');if(typeof m.showModal!=='function')return false;
+    const R=window.UniRc2Renderer,M=window.UniR4EditorMarkup;if(!R||!M)return false;
+    const day=isoDate(new Date()),vk=UNI_R4_VK;
+    m.id='uni-r4-personal-editor';m.className='personal-form personal-edit-form';m.setAttribute('aria-labelledby','p-form-title');
+    m.innerHTML=M.render(kind,subject,day,vk,kind==='note'?kgeuGetNote(subject):'',R.esc);if(!m.innerHTML)return false;
+    const form=m.querySelector('form'),save=form.querySelector('button[type="submit"]'),message=m.querySelector('#p-form-msg'),scope=uniR4GroupScope(),previous=document.activeElement;let busy=false;
+    m.addEventListener('close',()=>{m.remove();if(previous?.isConnected!==false)previous?.focus?.();},{once:true});
+    m.querySelector('[data-p-action="cancel"]').addEventListener('click',()=>m.close());
+    form.addEventListener('submit',e=>{
+      e.preventDefault();if(busy||document.getElementById('uni-r4-personal-editor')!==m||!m.open)return;
+      if(!uniR4GroupCurrent(scope)){message.textContent='Группа изменилась. Закрой форму и открой заново.';return;}
+      busy=true;save.disabled=true;
+      try{const fd=new FormData(form);const result=commit(fd);if(result===false){busy=false;save.disabled=false;return;}m.close();}
+      catch(_){message.textContent='Результат сохранения не подтверждён. Закрой форму и проверь список.';}
+    });
+    document.body.appendChild(m);try{m.showModal();return true;}catch(_){m.remove();return false;}
+  }
+  function uniR4CommitVkEntry(kind,fd){
+      const title=String(fd.get('title')||'').trim(),date=String(fd.get('date')||'').trim();
+      const subject=String(fd.get('subject')||'').trim(),note=String(fd.get('note')||'').trim();
+      if(!title){toast('Введи название');return false;}
+      if(kind!=='task'&&!serviceDateKey(date)){toast('Выбери дату');return false;}
+      if(kind==='task'){
+        if(date&&!serviceDateKey(date)){toast('Проверь срок задачи');return false;}
+        serviceData.tasks.push({id:'t_'+Date.now(),title:title,dueDate:date,subject:subject,note:note,done:false,createdAt:Date.now()});
+      }else if(kind==='deadline'){
+        serviceData.deadlines.push({id:'d_'+Date.now(),title:title,date:date,subject:subject,note:note,done:false});
+      }else if(kind==='event'){
+        const points=Math.max(0,Number(fd.get('points')||0));
+        serviceData.events.push({id:'e_'+Date.now(),title:title,date:date,points:points});
+        serviceData.hostel.social.push({id:'s_'+Date.now(),title:title,date:date,points:points,note:note||subject||'Добавлено из раздела мероприятий',fileName:''});
+      }
+      serviceSave();
+      document.getElementById('app').innerHTML=serviceRenderToday();
+      serviceBind();
+      toast('Запись сохранена');
+      return true;
+  }
+  function uniR4CommitVkNote(subject,note,custom=false){
+    if(custom&&!subject){toast('Введи название предмета');return false;}
+    kgeuSetNote(subject,note);
+    document.getElementById('app').innerHTML=serviceRenderNotes();serviceBind();
+    toast(note.trim()?'Заметка сохранена':custom?'Пустая заметка удалена':'Заметка удалена');return true;
   }
   /* END_R4_RENDER_ONLY_LAYER */
   function serviceRenderToday(){return uniR4HomeLayer(serviceRenderTodayLegacy());}
@@ -8852,6 +8956,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
   function serviceOpenSubjectNote(subject){
     const s=String(subject||'').trim();
     if(!s){toast('Укажи предмет');return;}
+    if(uniR4OpenEditor('note',s,fd=>uniR4CommitVkNote(s,String(fd.get('note')||''))))return;
     const current=kgeuGetNote(s);
     document.getElementById('app').innerHTML=uniR4EmbeddedForm('<div class="service-page"><section class="service-hero"><div class="service-kicker">Учёба · Заметки</div><h1 class="service-title">'+serviceEsc(s)+'</h1><div class="service-sub">Заметка сохранится по названию предмета и будет доступна в разделе «Заметки».</div></section><form class="service-form" id="service-note-edit-form" data-subject="'+serviceEsc(s)+'"><div><label for="note-content">Текст заметки</label><textarea id="note-content" name="note" maxlength="5000" rows="7" placeholder="Запиши важные даты, вопросы или материалы">'+serviceEsc(current)+'</textarea></div><div class="service-actions"><button class="service-btn primary" type="submit">Сохранить заметку</button><button class="service-btn" type="button" data-service-action="notes">Отмена</button></div></form></div>');
     serviceBind();
@@ -8979,6 +9084,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
     return '<div class="service-page"><section class="service-hero"><div class="service-kicker">Учёба</div><h1 class="service-title">Заметки</h1><div class="service-sub">Заметки привязаны к названию учебного предмета.</div><div class="service-actions"><button class="service-btn" data-service-action="study">Учёба</button><button class="service-btn" data-service-action="service-home">← Мой сервис</button></div></section><section><div class="service-section-title"><h2>Предметы</h2></div><div class="service-list">'+(rows||'<div class="service-empty">Предметы появятся после загрузки расписания. Открой «Учёба», чтобы добавить заметку к предмету.</div>')+'</div><div class="service-actions"><button class="service-btn" data-service-action="note-custom">+ Заметка по предмету</button></div></section></div>';
   }
   function serviceOpenCustomNote(){
+    if(uniR4OpenEditor('custom-note','',fd=>uniR4CommitVkNote(String(fd.get('subject')||'').trim(),String(fd.get('note')||''),true)))return;
     const subjects=serviceSubjectList();
     const options=subjects.map(function(subject){return '<option value="'+serviceEsc(subject)+'"></option>';}).join('');
     document.getElementById('app').innerHTML=uniR4EmbeddedForm('<div class="service-page"><section class="service-hero"><div class="service-kicker">Учёба</div><h1 class="service-title">Новая заметка</h1><div class="service-sub">Введи название предмета. Если расписание уже загружено, можно выбрать предмет из подсказок.</div></section><form class="service-form" id="service-note-form"><div><label for="note-subject">Предмет</label><input id="note-subject" name="subject" list="note-subject-options" required maxlength="180" placeholder="Название предмета"><datalist id="note-subject-options">'+options+'</datalist></div><div><label for="note-content">Заметка</label><textarea id="note-content" name="note" maxlength="5000" rows="5" placeholder="Запиши важные даты, вопросы или материалы"></textarea></div><div class="service-actions"><button class="service-btn primary" type="submit">Сохранить заметку</button><button class="service-btn" type="button" data-service-action="notes">Отмена</button></div></form></div>');
@@ -9260,7 +9366,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
       '<section class="service-card"><h3>Что можно улучшить</h3><p>'+(taskOverdue?('Сейчас есть '+taskOverdue+' просроченных задач — их можно разобрать в разделе «Учёба».'):(taskOpen?'Активные задачи без просрочки — можно заранее закрывать ближайшие сроки.':'Все задачи отмечены как выполненные.'))+'</p></section>'+
       '</div>';
   }
-  function serviceRenderReminders(){return uniR4RemindersLayer(serviceRenderRemindersLegacy());}
+  function serviceRenderReminders(){return uniR4RemindersLayer(null);}
   function serviceRenderRemindersLegacy(){
     const r=serviceData.reminders||{enabled:false,taskDays:1,deadlineDays:1,eventDays:1};
     const items=serviceReminderItems();
@@ -9432,13 +9538,24 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
       if(close) close.click();
       const app=document.getElementById('app');
       if(!app) return;
+      // This is a real Service route, not a second render over Schedule.
+      // Invalidate prior public render/teacher work without another startup,
+      // fetch, or Service-home render; the old selected view is still used.
+      if(currentMode==='teachers'){__uniTeacherEpoch++;__uniTeacherStatus='';}
+      if(teacherView){__uniOpenEpoch++;teacherView=null;const tabs=document.getElementById('tabs');if(tabs)tabs.style.display='';setBackButton(false);}
+      __uniRenderEpoch++;currentMode='service';
       app.innerHTML=view==='profile'?uniR4RenderProfile():view==='sync'?serviceRenderSync():serviceRenderData();
       serviceBind();
       window.scrollTo({top:0,behavior:'smooth'});
     });
   });
 
+  function uniR4VkSyncDock(forceHide=false,doc=document){
+    const port=doc.getElementById('uni-vk-sync-port');
+    if(port)port.hidden=!!forceHide||!doc.querySelector('#app .uni-sync-page');
+  }
   function serviceBind(){
+    uniR4VkSyncDock();
     uniR4LayerStyle(!!document.querySelector('#app .uni-legacy-r4-surface'));
     uniR4ReminderBusy();
     const r4Refresh=document.querySelector('[data-r4-reminder-refresh]'),r4Review=document.querySelector('[data-r4-reminder-review]');
@@ -9446,6 +9563,11 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
     if(r4Review)r4Review.addEventListener('click',function(){if(document.querySelector('[data-r4-reminder-review]')===r4Review)return uniR4ReminderReviewed();});
     if(document.querySelector('.service-hostel-module')){
       serviceHostelApplyView();
+      const picker=document.getElementById('social-file'),fileStatus=document.getElementById('social-file-status');
+      if(picker&&fileStatus&&!picker.__uniR4FileStatusBound){
+        picker.__uniR4FileStatusBound=true;
+        picker.addEventListener('change',function(){if(document.getElementById('social-file')!==picker)return;fileStatus.textContent=picker.files?.[0]?.name||'Файл пока не выбран.';});
+      }
       document.querySelectorAll('[data-hostel-view]').forEach(function(button){
         button.addEventListener('click',function(){
           serviceHostelView=button.getAttribute('data-hostel-view')||'overview';
@@ -9477,28 +9599,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
       toast(note.trim()?'Заметка сохранена':'Пустая заметка удалена');
     });
     const entryForm=document.getElementById('service-entry-form');
-    if(entryForm)entryForm.addEventListener('submit',function(e){
-      e.preventDefault();
-      const fd=new FormData(entryForm),kind=entryForm.getAttribute('data-kind');
-      const title=String(fd.get('title')||'').trim(),date=String(fd.get('date')||'').trim();
-      const subject=String(fd.get('subject')||'').trim(),note=String(fd.get('note')||'').trim();
-      if(!title){toast('Введи название');return;}
-      if(kind!=='task'&&!/^\d{4}-\d{2}-\d{2}$/.test(date)){toast('Выбери дату');return;}
-      if(kind==='task'){
-        if(date&&!/^\d{4}-\d{2}-\d{2}$/.test(date)){toast('Проверь срок задачи');return;}
-        serviceData.tasks.push({id:'t_'+Date.now(),title:title,dueDate:date,subject:subject,note:note,done:false,createdAt:Date.now()});
-      }else if(kind==='deadline'){
-        serviceData.deadlines.push({id:'d_'+Date.now(),title:title,date:date,subject:subject,note:note,done:false});
-      }else if(kind==='event'){
-        const points=Math.max(0,Number(fd.get('points')||0));
-        serviceData.events.push({id:'e_'+Date.now(),title:title,date:date,points:points});
-        serviceData.hostel.social.push({id:'s_'+Date.now(),title:title,date:date,points:points,note:note||subject||'Добавлено из раздела мероприятий',fileName:''});
-      }
-      serviceSave();
-      document.getElementById('app').innerHTML=serviceRenderToday();
-      serviceBind();
-      toast('Запись сохранена');
-    });
+    if(entryForm)entryForm.addEventListener('submit',function(e){e.preventDefault();return uniR4CommitVkEntry(entryForm.getAttribute('data-kind'),new FormData(entryForm));});
     document.querySelectorAll('[data-calendar-date]').forEach(function(b){b.addEventListener('click',function(){serviceCalendarSelected=b.getAttribute('data-calendar-date')||serviceCalendarSelected;serviceCalendarDate=new Date(serviceCalendarSelected+'T00:00:00');document.getElementById('app').innerHTML=serviceRenderCalendar();serviceBind();});});
     const calPrev=document.querySelector('[data-calendar-prev]');
     if(calPrev)calPrev.addEventListener('click',function(){serviceCalendarDate=new Date(serviceCalendarDate.getFullYear(),serviceCalendarDate.getMonth()-1,1);serviceCalendarSelected=serviceCalendarMonthKey(serviceCalendarDate)+'-01';document.getElementById('app').innerHTML=serviceRenderCalendar();serviceBind();});
@@ -9557,7 +9658,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
     });
     document.querySelectorAll('[data-service-action]').forEach(function(b){b.addEventListener('click',async function(){
       const a=b.getAttribute('data-service-action');
-      if(a==='task'||a==='deadline'||a==='event'){document.getElementById('app').innerHTML=serviceRenderEntryForm(a);serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
+      if(a==='task'||a==='deadline'||a==='event'){if(uniR4OpenEditor(a,'',fd=>uniR4CommitVkEntry(a,fd)))return;document.getElementById('app').innerHTML=serviceRenderEntryForm(a);serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
       if(a==='notes'){document.getElementById('app').innerHTML=serviceRenderNotes();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
       if(a==='note-custom')return serviceOpenCustomNote();
       if(a==='service-home'){document.getElementById('app').innerHTML=serviceRenderToday();serviceBind();window.scrollTo({top:0,behavior:'smooth'});return;}
@@ -9652,6 +9753,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
       if(a==='study'){document.getElementById('app').innerHTML=serviceRenderStudy();serviceBind();uniR4StudyJump(b);return;}
       if(a==='profile-group'){openGroupModal();return;}
       if(a==='schedule'||a==='today'){switchTab('today');return;}
+      if(a==='attachment-clear'){if(document.querySelector('[data-service-action="attachment-clear"]')!==b)return;const picker=document.getElementById('social-file'),fileStatus=document.getElementById('social-file-status');if(picker){picker.value='';if(fileStatus)fileStatus.textContent='Файл пока не выбран.';}return;}
       if(a==='service-home'){document.getElementById('app').innerHTML=serviceRenderToday();serviceBind();return;}
       if(a==='save-hostel-goals'){
         serviceData.hostel.adminGoal=serviceNonNegativeNumber(document.getElementById('hostel-admin-goal').value,serviceNonNegativeNumber(serviceData.hostel.adminGoal,100));
@@ -9707,6 +9809,7 @@ function renderToday(){const d=isoDate(new Date());return __uniPublicSurface(__u
 
   let __uniRenderEpoch=0;
   function render() {
+    uniR4VkSyncDock(true);
     __uniPublicDock(true);
     uniR4LayerStyle(false);
     const app = document.getElementById('app'); const renderEpoch=++__uniRenderEpoch;const scope=uniR4GroupScope();
@@ -10122,6 +10225,14 @@ document.addEventListener("DOMContentLoaded", () => {
     if (node) node.textContent = message;
     const feedback = document.getElementById('shared-sync-feedback');
     if (feedback && error) feedback.textContent = error;
+    // The existing status/feedback are visible even when additional controls
+    // are collapsed. A real existing conflict opens them, never starts a write.
+    const extra=document.getElementById('uni-vk-sync-extra'),attention=document.getElementById('uni-vk-sync-attention');
+    if(typeof message==='string'&&(/^(?:Есть конфликт(?::| настроек профиля:)|Облако изменилось во время (?:записи|объединения)\.)/.test(message)||error==='sync_revision_conflict')){
+      if(extra)extra.open=true;if(attention)attention.hidden=false;
+    }else if(typeof message==='string'&&/^(?:Данные VK и Telegram синхронизированы\.|Записи VK и Telegram объединены\.|Локальная версия VK отправлена в облако\.|Облачная версия загружена\.)/.test(message)){
+      if(attention)attention.hidden=true;if(feedback)feedback.textContent='';
+    }
   }
   function setLinkUiState(linked) {
     const input = document.getElementById('shared-link-code');

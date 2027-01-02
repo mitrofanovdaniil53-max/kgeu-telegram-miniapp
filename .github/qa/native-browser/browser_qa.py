@@ -3,13 +3,21 @@
 import argparse, base64, struct, zlib, contextlib, hashlib, html, http.server, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
 from html.parser import HTMLParser
 
-SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes', 'uni-r4-winter', 'uni-r4-shell-mount')
-SCRIPT_SHA256 = {'uni-r4-renderer':'7401cb8d4ffb8cf60d95fe2957550bda9ea6475ec5e20f4ac1220d22689f72a4','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563','uni-r4-winter':'c9ddade9b86a337d4ca41b3dfdb3fb4db9ec819a192ca547956b1729a540e1ec','uni-r4-shell-mount':'55cd86379336d7caf3a8747f0c386d7c282ac07e22b88be19ca2c770da73df33'}
+SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes', 'uni-r4-winter', 'uni-r4-appearance', 'uni-r4-editor-markup', 'uni-r4-shell-mount')
+SCRIPT_SHA256 = {'uni-r4-renderer':'7401cb8d4ffb8cf60d95fe2957550bda9ea6475ec5e20f4ac1220d22689f72a4','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563','uni-r4-appearance':'d6fb90564983b83de8d1262785dae27f1e6f169776fa79a873fedcdac07ac10d','uni-r4-editor-markup':'a2d1f209f3e93eeec406561a4689783dd438a41e0ac62abc662b7e269cd2313e','uni-r4-winter':'c9ddade9b86a337d4ca41b3dfdb3fb4db9ec819a192ca547956b1729a540e1ec','uni-r4-shell-mount':'55cd86379336d7caf3a8747f0c386d7c282ac07e22b88be19ca2c770da73df33'}
 APPROVED_PRIMARY={'tg':'d935b0212fa7980137fd2d139be713ddf2b2f1982e0e0767ccf64d62e694c254','vk':'1c760356a8a4d5bbabe9ddb3892e9c65437332431d4da876eaa15143506336b8'}
 APPROVED_LAYERS={'uni-r4-approved-group':'ff5bb4c87cc606ec7e9534465914f3cde3bcf19f2a7bfae562abde4f947414db','uni-r4-personal-layer':'04caef455760a3f9fd5f0732dbf9bab717676791c646f7fbf6d4794213c60b0e','uni-r4-approved-appearance':'0ebe9da8b637a595dd0a3a5e8d6d28e6b10ea30a507778c49f7e51b9f8876949'}
+FRAGMENTS={
+ 'reminders':(r"(    let body=Q\.reminders\(serviceData,today,.*?\n    return body\.replace\('<div class=\"service-page uni-legacy-r4-surface\">','<div class=\"service-page uni-legacy-r4-surface\">'\+fence\);\n)",'11aa699ee46f07f76d98cc764518fa7b0bc8cb0fe227e62fc00514fd14168db0'),
+ 'agenda':(r"(  function serviceReminderItems\(\)\{.*?\n  \}\n)",'958756335558a01988130d6f303e2f25b489d649b73ddc37796132fa0a9f4cd1'),
+ 'theme':(r"(  function uniR4SettingsThemePaint\(\)\{.*?\n  \}\n)",'8e0cfb6c1d9193f98dd9a9470c92779e2d609884893c7331512249f11b4b104e'),
+ 'winterpaint':(r"(function uniR4WinterPaint\(\)\{.*?\n\}\n)",'08efcd65a416b6e64bc13a29345f300abcf43e26c1d23371bdaaa991ce99a67b'),
+ 'density':(r"(  function syncAppearanceControls\(\) \{.*?\n  \}\n)",'a86f25d8f1b24c19b4000e3d0d09209336183d854b6893afa1ed7ba26c671b1f')
+}
 WIDTHS = (320,390,430,768,1440)
 THEMES = ('light','dark')
-SHOT_MODES=('day','month','service','settings')
+SHOT_DEFAULT=('day','month','service','settings')
+SHOT_MODES=SHOT_DEFAULT+('teachers','hostel','reminders','task')
 SHOT_WIDTH=390
 SHOT_HEIGHT=844
 SHOT_MAX_BYTES=300000
@@ -123,7 +131,22 @@ def parse_candidate(blob):
     else:raise ValueError('full-shell gate: actual provider root missing/ambiguous')
     shell.verify(platform)
     p=Candidate();p.feed(source);p.close();p.verify(platform)
-    p.shell=shell;p.platform=platform;return p
+    fragments={}
+    for k,(pattern,digest) in FRAGMENTS.items():
+        matches=re.findall(pattern,source,re.S)
+        if len(matches)!=1 or hashlib.sha256(matches[0].encode()).hexdigest()!=digest or DANGEROUS.search(matches[0]) or re.search(r'https?:|</script',matches[0],re.I):
+            raise ValueError('reviewed private visual fragment mismatch '+k)
+        fragments[k]=matches[0]
+    p.shell=shell;p.platform=platform;p.fragments=fragments;return p
+
+def fragment_script(f):
+    code=(ROOT/'visual_fragments_template.js').read_text(encoding='utf-8')
+    for k,v in f.items():
+        marker='/*__UNI_'+k.upper()+'__*/'
+        if code.count(marker)!=1:raise ValueError('visual fragment marker mismatch')
+        code=code.replace(marker,v)
+    if '/*__UNI_' in code or DANGEROUS.search(code) or re.search(r'https?:|</script',code,re.I):raise ValueError('unsafe visual fragment wrapper')
+    return code
 
 def child(p, platform, theme, nonce, fixture):
     n=html.escape(nonce)
@@ -135,6 +158,7 @@ def child(p, platform, theme, nonce, fixture):
     scripts=[]
     for key in SCRIPT_IDS:
         scripts.append('<script nonce="'+n+'" id="'+key+'">'+p.scripts[key]+'</script>')
+    scripts.append('<script nonce="'+n+'" id="uni-qa-reviewed-visual-fragments">'+fragment_script(p.fragments)+'</script>')
     trap="""'use strict';for(const k of ['fetch','XMLHttpRequest','WebSocket','EventSource','Worker','SharedWorker'])Object.defineProperty(window,k,{value:function(){throw Error('network/worker held in fixture')},configurable:false,writable:false});Object.defineProperty(navigator,'sendBeacon',{value:function(){throw Error('network held in fixture')},configurable:false,writable:false});"""
     if platform!=p.platform:raise ValueError('provider/actual shell mismatch')
     attrs=dict(p.shell.html_attrs);classes=attrs.get('class','').split()
@@ -276,9 +300,9 @@ def validate_png(value):
     if not ended or pos!=len(raw) or seen[0]!=b'IHDR' or seen[-1]!=b'IEND' or seen.count(b'IHDR')!=1 or seen.count(b'IEND')!=1 or b'IDAT' not in seen:raise ValueError('incomplete PNG screenshot')
     return b''.join(clean),w,h
 
-def capture_shots(base,route,url,platform):
+def capture_shots(base,route,url,platform,modes=SHOT_DEFAULT):
     ok=True
-    for mode in SHOT_MODES:
+    for mode in modes:
         try:
             target=url+'shot?mode='+mode
             request(base,route+'/url','POST',{'url':target},stage='navigate')
@@ -305,7 +329,7 @@ def capture_shots(base,route,url,platform):
             print('UNI_QA_SHOT_FAIL',platform,mode,detail);ok=False
     return ok
 
-def driver_run(url,screenshot_platform=None):
+def driver_run(url,screenshot_platform=None,screenshot_modes=SHOT_DEFAULT):
     preflight(url)
     driver=shutil.which('chromedriver')
     if not driver and os.getenv('CHROMEWEBDRIVER'):driver=str(pathlib.Path(os.environ['CHROMEWEBDRIVER'])/'chromedriver')
@@ -333,7 +357,7 @@ def driver_run(url,screenshot_platform=None):
             if not isinstance(result,dict):raise RuntimeError('invalid browser poll')
             if result.get('root') is not True and result.get('ready')!='loading':raise RuntimeError('browser did not load expected loopback fixture root')
             if result.get('root') is True and result.get('report') is not None:
-                shots_ok=capture_shots(base,route,url,screenshot_platform) if screenshot_platform else True
+                shots_ok=capture_shots(base,route,url,screenshot_platform,screenshot_modes) if screenshot_platform else True
                 return result['report'],shots_ok
             time.sleep(.2)
         raise TimeoutError('synthetic browser report missing')
@@ -369,7 +393,10 @@ def main():
     parser.add_argument('--v2-zip',type=pathlib.Path,help='local-only verified private QA input; never used in CI')
     mode=parser.add_mutually_exclusive_group(required=True);mode.add_argument('--driver',action='store_true');mode.add_argument('--local-dump',action='store_true');mode.add_argument('--static',action='store_true')
     parser.add_argument('--screenshots',choices=('tg','vk'),help='explicit synthetic 390px light PNG evidence in stdout; no artifact uploads')
+    parser.add_argument('--screenshot-modes',default=','.join(SHOT_DEFAULT),help='comma-separated explicit synthetic mode subset')
     a=parser.parse_args()
+    screenshot_modes=tuple(a.screenshot_modes.split(','))
+    if not screenshot_modes or len(set(screenshot_modes))!=len(screenshot_modes) or any(m not in SHOT_MODES for m in screenshot_modes):raise SystemExit('invalid screenshot mode subset')
     if a.screenshots and not a.driver:raise SystemExit('screenshots require driver mode')
     if a.v2_zip:
         if a.driver:raise SystemExit('private zip prohibited in CI driver mode')
@@ -382,7 +409,7 @@ def main():
     for p,c in candidates.items():print(p,'source SHA256',hashlib.sha256(blobs[p]).hexdigest(),'styles',len(c.styles),'renderer blocks',len(c.scripts))
     if a.static:return
     with serve(candidates,a.screenshots) as url:
-        report,shots_ok=driver_run(url,a.screenshots) if a.driver else (dump_run(url),True)
+        report,shots_ok=driver_run(url,a.screenshots,screenshot_modes) if a.driver else (dump_run(url),True)
     expected={(p,t,w) for p in ('tg','vk') for t in THEMES for w in WIDTHS}
     received={(r['platform'],r['theme'],r['expected']) for r in report}
     if received!=expected or len(report)!=len(expected):raise SystemExit('missing/duplicate fixture configurations')

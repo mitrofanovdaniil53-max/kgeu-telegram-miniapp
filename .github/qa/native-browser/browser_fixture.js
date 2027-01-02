@@ -2,7 +2,7 @@
  * hard-coded synthetic records, NO old main runtime, SDK, proof or request. */
 'use strict';
 const q = new URLSearchParams(location.search), platform = q.get('p'), theme = q.get('t'), expected = Number(q.get('w')), shot=q.get('shot');
-const R = window.UniRc2Renderer, Q = window.UNIPersonalRoutes, Shell = window.UniR4Shell;
+const R = window.UniRc2Renderer, Q = window.UNIPersonalRoutes, Shell = window.UniR4Shell, F=window.UniQAVisualFragments, Editor=window.UniR4EditorMarkup;
 const results = [], day = '2027-01-02';
 let current = '';
 function check(ok, label, details = null) { results.push({screen: current,check: label,ok:!!ok,...(ok||details===null?{}:{details})}); }
@@ -117,15 +117,53 @@ function shellChecks(name,mode){
   if(rows.length===2)check(Math.abs(rect(rows[1]).top-rect(rows[0]).bottom-8)<=1,'shell teacher cards actual 8px gap');
  }
 }
+const teacherMarkup=()=>R.renderTeachers({scope:'all',status:'ready',items:[{id:'900000010',name:'Тестовый преподаватель',subjects:['Тестовая дисциплина']},{id:'900000011',name:'Преподаватель с очень длинным именем для проверки переноса',subjects:['Тестовая дисциплина']}],hasIndex:true,query:''});
+const reminderMarkup=(pending=false)=>F.reminders(data,day,{state:'ready',rows:[{id:'SYNTHETIC_REMINDER',title:'Тестовое напоминание',date:'2027-01-03',time:'13:00',note:'Синтетический текст'}],pending,unknown:pending,draft:{title:'',note:'',date:'2027-01-03',time:'13:00'}},platform==='vk');
+function reminderChecks(pending){
+ const vk=platform==='vk',prefix=vk?'p-reminder-':'telegram-reminder-';
+ for(const key of ['title','date','time','note']){const field=must('#'+prefix+key);box('#'+prefix+key);if(field)check(field.disabled===pending,'reminder field pending gate '+key);}
+ const create=vk?must('[data-vk-personal-reminder-form] button[type="submit"]'):must('[data-reminder-add]'),remove=must(vk?'[data-vk-reminder-delete]':'[data-reminder-delete]');
+ if(create)check(create.disabled===pending,'reminder create pending gate');
+ if(remove)check(remove.disabled===pending,'reminder delete pending gate');
+ must('[data-r4-reminder-refresh]');must('.personal-reminder-section');
+ if(vk){must('[data-reminders-toggle]');must('[data-service-action="request-notifications"]')}
+ const form=vk?must('[data-vk-personal-reminder-form]'):null;
+ if(form)check(['title','date','time','note'].every(k=>form.elements.namedItem(k)),'reminder actual VK form named fields');
+ if(pending)check(document.getElementById('app').textContent.includes('Результат не подтверждён'),'reminder visible unknown-effect fence');
+}
+async function editorDialog(kind,keep=false){
+ current='editor-'+kind;
+ const d=document.createElement('dialog');d.id='uni-r4-personal-editor';d.className='personal-form personal-edit-form';d.setAttribute('aria-labelledby','p-form-title');
+ // Exact production-reused pure markup; no live editor/commit/click handler.
+ d.innerHTML=Editor.render(kind,'Тестовая дисциплина',day,platform==='vk','Синтетическая заметка',R.esc);
+ document.body.appendChild(d);d.showModal();
+ await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+ const bounds=rect(d);
+ check(d.open&&shown(d)&&d.getAttribute('aria-labelledby')==='p-form-title'&&!!d.querySelector('#p-form-title'),'editor actual native dialog structure');
+ check(bounds.width<=document.documentElement.clientWidth+1&&bounds.left>=-1&&bounds.right<=document.documentElement.clientWidth+1&&d.scrollWidth<=d.clientWidth+1,'editor horizontal overflow',{width:bounds.width,scroll:d.scrollWidth,client:d.clientWidth});
+ check(bounds.height<=window.innerHeight+1&&bounds.top>=-1&&bounds.bottom<=window.innerHeight+1,'editor viewport height bounds',{height:bounds.height,top:bounds.top,bottom:bounds.bottom});
+ const form=d.querySelector('form.personal-editor'),cancel=d.querySelector('[data-p-action="cancel"]'),save=d.querySelector('button[type="submit"]');
+ check(!!form&&shown(cancel)&&shown(save)&&rect(cancel).height>=43.5&&rect(save).height>=43.5,'editor exact two actions and minimum targets');
+ const controls=[...d.querySelectorAll('input,textarea,button')].filter(shown);
+ check(controls.every(e=>{const r=rect(e);return r.left>=bounds.left-1&&r.right<=bounds.right+1&&r.height>=43.5}),'editor visible fields fit dialog width/44px');
+ const date=d.querySelector('#p-date');
+ if(['task','deadline','event'].includes(kind))check(!!d.querySelector('#p-title')&&!!date&&date.required===(kind!=='task'),'editor date semantics');
+ if(kind==='event')check(!!d.querySelector('#p-points'),'editor event points field');
+ if(kind==='note'||kind==='custom-note')check(!!d.querySelector('#p-note')&&(kind!=='custom-note'||!!d.querySelector('#p-note-subject')),'editor note fields');
+ if(!keep){d.close();d.remove();}
+}
 (async()=>{try{
- if(!R||!Q||!window.UniWinterSeason||!Shell||typeof Shell.mount!=='function'||typeof Shell.visualSync!=='function')throw Error('missing candidate renderer/shell adapter');
+ if(!R||!Q||!F||!Editor||!window.UNIAppearance||!window.UniWinterSeason||!Shell||typeof Shell.mount!=='function'||typeof Shell.visualSync!=='function')throw Error('missing candidate renderer/shell adapter');
  // Only synthetic display labels, no class/style or layout mutation.
  document.getElementById('group-sub').textContent='SYNTHETIC_GROUP · Тестовый институт';
  document.getElementById('status-text').textContent='Синтетическое расписание проверено';
  if(shot){
-  if(theme!=='light'||expected!==390||!['day','month','service','settings'].includes(shot))throw Error('invalid screenshot fixture');
+  if(theme!=='light'||expected!==390||!['day','month','service','settings','teachers','hostel','reminders','task'].includes(shot))throw Error('invalid screenshot fixture');
   if(shot==='month')await render('month',R.renderMonthGrid({year:2027,month:0,selectedDate:day,today:day,groupName:'SYNTHETIC_GROUP',instituteName:'Тестовый институт',getRaw,selectedBlock:R.renderDay({...ctx,compact:true})}),()=>{});
-  else if(shot==='service')await render('service','<div class="service-page uni-service-home uni-legacy-r4-surface">'+R.renderServiceStart({group:'SYNTHETIC_GROUP',subjectCount:1,totalPoints:2,goal:250})+Q.homeLists(data,day)+'</div>',()=>{});
+  else if(shot==='teachers')await render('teachers',teacherMarkup(),()=>{});
+  else if(shot==='hostel')await render('hostel-overview',Q.hostel(data,'overview',day,true),()=>{});
+  else if(shot==='reminders')await render('reminders-ready',reminderMarkup(),()=>reminderChecks(false));
+  else if(shot==='service'||shot==='task')await render('service','<div class="service-page uni-service-home uni-legacy-r4-surface">'+R.renderServiceStart({group:'SYNTHETIC_GROUP',subjectCount:1,totalPoints:2,goal:250})+Q.homeLists(data,day)+'</div>',()=>{});
   else await render('day',R.renderDay(ctx),()=>{});
   if(shot==='settings'){
    // Synthetic-only visual evidence: open the actual candidate native dialog.
@@ -133,10 +171,12 @@ function shellChecks(name,mode){
    const dlg=document.getElementById('group-modal'),label=document.getElementById('settings-current-group');
    if(!(dlg instanceof HTMLDialogElement)||dlg.open)throw Error('settings visual dialog unavailable');
    if(label)label.textContent='Тестовый институт · SYNTHETIC_GROUP';
-   dlg.showModal();
+   F.settingsPaint(theme);dlg.setAttribute('aria-hidden','false');dlg.showModal();document.getElementById('group-close')?.focus({preventScroll:true});
    await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
    if(!dlg.open||!shown(dlg))throw Error('settings visual dialog failed to open');
+   check(dlg.querySelector('[data-uni-theme="light"]')?.getAttribute('aria-pressed')==='true'&&dlg.querySelector('[data-density="standard"]')?.getAttribute('aria-pressed')==='true','settings exact synthetic preference paint');
   }
+  if(shot==='task')await editorDialog('task',true);
   window.__qaShot={ready:true,mode:shot,layoutOk:results.every(r=>r.ok)};
   return;
  }
@@ -149,10 +189,13 @@ function shellChecks(name,mode){
  const studyCtx={today:day,subjects:['Тестовая дисциплина'],filter:'all',query:'',subject:'',noSubject:false,hasNote:()=>false,customNote:platform==='vk'};
  await render('study',Q.study(data,studyCtx),()=>{must('[data-p-action="task"]');must('[data-p-action="deadline"]');must('[data-p-toggle="task"]');must('[data-p-toggle="deadline"]');});
  for (const panel of ['overview','admin','social','history']){
- await render('hostel-'+panel,Q.hostel(data,panel,day,true),()=>{must('.hostel-module-nav');must('[data-p-action="hostel-overview"]');must('[data-p-action="hostel-admin"]');must('[data-p-action="hostel-social"]');must('[data-p-action="hostel-history"]');if(panel==='admin'){box('#p-work-minutes');box('#p-work-date')}if(panel==='social'){box('#p-social-date')}});
+ await render('hostel-'+panel,Q.hostel(data,panel,day,true),()=>{must('.hostel-module-nav');must('[data-p-action="hostel-overview"]');must('[data-p-action="hostel-admin"]');must('[data-p-action="hostel-social"]');must('[data-p-action="hostel-history"]');if(panel==='admin'){box('#p-work-minutes');box('#p-work-date')}if(panel==='social'){box('#p-social-date');must('#p-social-file');must('[data-p-action="attachment-clear"]');must('#p-social-file-status')}});
  }
+ await render('reminders-ready',reminderMarkup(),()=>reminderChecks(false));
+ await render('reminders-pending',reminderMarkup(true),()=>reminderChecks(true));
  await render('calendar',Q.calendar(data,'2027-01',day,getRaw),()=>{grid('.service-calendar-grid',7);must('[data-p-action="calendar-prev"]');must('[data-p-action="calendar-next"]');});
  await render('first-entry',R.renderFirstEntry('role'),()=>{must('.uni-first-choice',2);target('.uni-first-choice',2,44,72);});
+ for(const kind of (platform==='vk'?['task','deadline','event','note','custom-note']:['task','deadline','event','note']))await editorDialog(kind);
  // Assert theme variables actually apply rather than relying on selector presence.
  current='style'; const style=getComputedStyle(document.documentElement);
  check(style.getPropertyValue('--bg').trim().length>0,'candidate theme variable');
