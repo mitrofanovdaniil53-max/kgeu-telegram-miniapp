@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic renderer/layout QA only. Never executes native app bootstrap or SDKs."""
-import argparse, contextlib, hashlib, html, http.server, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, zipfile
+import argparse, contextlib, hashlib, html, http.server, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
 from html.parser import HTMLParser
 
 SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes')
@@ -72,9 +72,14 @@ def serve(candidates):
     nonce=secrets.token_urlsafe(24)
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_): pass
+        def do_CONNECT(self): self.send_error(403)
+        def do_POST(self): self.send_error(405)
         def do_GET(self):
+            # Accept direct and proxy absolute-form GET only for this exact fixture origin.
+            # This server never forwards requests and never opens CONNECT tunnels.
             u=urllib.parse.urlsplit(self.path)
-            if self.headers.get('Host')!='127.0.0.1:'+str(self.server.server_port):self.send_error(403);return
+            host='127.0.0.1:'+str(self.server.server_port)
+            if self.headers.get('Host')!=host or u.fragment or (u.scheme or u.netloc) and (u.scheme!='http' or u.netloc!=host):self.send_error(403);return
             if u.path=='/' and not u.query: body=outer(nonce)
             elif u.path=='/fixture':
                 qs=urllib.parse.parse_qs(u.query)
@@ -94,19 +99,64 @@ def serve(candidates):
     finally:server.shutdown();server.server_close()
 
 # Only localhost/our own server is used by this driver client. Disable system proxy.
-opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-def request(base,path,method='GET',data=None):
-    if not base.startswith('http://127.0.0.1:'):raise ValueError('non-loopback driver')
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+ERROR_CODES={'unknown error','session not created','invalid argument','invalid session id','timeout','script timeout','no such window','unknown command','unsupported operation','unexpected alert open','javascript error','unable to set cookie','element not interactable','stale element reference','no such element'}
+NET_ERRORS={'ERR_NAME_NOT_RESOLVED','ERR_PROXY_CONNECTION_FAILED','ERR_CONNECTION_REFUSED','ERR_TUNNEL_CONNECTION_FAILED','ERR_BLOCKED_BY_CLIENT','ERR_INVALID_URL','ERR_UNSAFE_PORT','ERR_CONNECTION_RESET','ERR_TIMED_OUT','ERR_NETWORK_CHANGED','ERR_ADDRESS_UNREACHABLE','ERR_ABORTED','ERR_INVALID_RESPONSE','ERR_HTTP_RESPONSE_CODE_FAILURE','ERR_INTERNET_DISCONNECTED','ERR_CONNECTION_CLOSED','ERR_PROXY_AUTH_UNSUPPORTED','ERR_NO_SUPPORTED_PROXIES','ERR_CONNECTION_FAILED','ERR_PROXY_CERTIFICATE_INVALID'}
+STAGES={'webdriver','status','session','navigate','execute','delete'}
+def safe_driver_error(body):
+    """Expose only allowlisted W3C error category and Chromium net error token.
+    Never echo paths, URLs, session identifiers, stacks or free-form messages."""
+    try:
+        v=json.loads(body).get('value',{})
+        if not isinstance(v,dict):return 'unclassified'
+        error=v.get('error')
+        category=error if isinstance(error,str) and error in ERROR_CODES else 'unclassified'
+        message=v.get('message')
+        if not isinstance(message,str):return category
+        net=re.search(r'net::(ERR_[A-Z0-9_]{1,60})(?![A-Z0-9_])',message)
+        return category+(' net::'+net[1] if net and net[1] in NET_ERRORS else '')
+    except (ValueError,TypeError,AttributeError):return 'unclassified'
+
+def request(base,path,method='GET',data=None,stage='webdriver'):
+    if not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}',base) or stage not in STAGES:raise ValueError('non-loopback driver or unknown stage')
     payload=json.dumps(data).encode() if data is not None else None
     r=urllib.request.Request(base+path,data=payload,method=method,headers={'Content-Type':'application/json'})
-    with opener.open(r,timeout=20) as res:result=json.load(res)
-    if 'value' not in result:raise ValueError('invalid WebDriver response')
+    try:
+        with opener.open(r,timeout=35) as res:result=json.load(res)
+    except urllib.error.HTTPError as e:
+        detail='unclassified'
+        try:detail=safe_driver_error(e.read(32768))
+        except (OSError,ValueError):pass
+        finally:e.close()
+        raise RuntimeError(f'WebDriver {stage} HTTP {e.code}: {detail}') from None
+    except (urllib.error.URLError,TimeoutError):
+        raise RuntimeError(f'WebDriver {stage}: local transport unavailable or timed out') from None
+    if not isinstance(result,dict) or 'value' not in result:raise ValueError('invalid WebDriver response')
     return result['value']
 
-def chrome_args():
-    return ['--headless=new','--disable-background-networking','--disable-component-update','--disable-sync','--disable-default-apps','--no-first-run','--no-default-browser-check','--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=127.0.0.1;localhost','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost','--window-size=1600,1000','--disable-dev-shm-usage']
+def fixture_origin(url):
+    m=re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})/',url)
+    if not m or not 1<=int(m[1])<=65535:raise ValueError('fixture origin must be exact loopback')
+    return url[:-1]
+
+def preflight(url):
+    fixture_origin(url)
+    try:
+        with opener.open(url,timeout=5) as r:
+            if r.status!=200 or "connect-src 'none'" not in r.headers.get('Content-Security-Policy','') or b'id="qa-result"' not in r.read(65536):
+                raise RuntimeError('fixture root preflight mismatch')
+    except (urllib.error.URLError,TimeoutError):raise RuntimeError('fixture root preflight unavailable') from None
+
+def chrome_args(url):
+    # Loopback-only rejecting proxy; never forwards, including external IPs and CONNECT.
+    # Absolute-form requests to the fixture itself work even if Chrome bypass matching differs.
+    origin=fixture_origin(url)
+    return ['--headless=new','--disable-background-networking','--disable-component-update','--disable-sync','--disable-default-apps','--no-first-run','--no-default-browser-check','--proxy-server='+origin,'--proxy-bypass-list=127.0.0.1;localhost','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--window-size=1600,1000','--disable-dev-shm-usage']
 
 def driver_run(url):
+    preflight(url)
     driver=shutil.which('chromedriver')
     if not driver and os.getenv('CHROMEWEBDRIVER'):driver=str(pathlib.Path(os.environ['CHROMEWEBDRIVER'])/'chromedriver')
     chrome=shutil.which('google-chrome') or shutil.which('chromium')
@@ -118,22 +168,26 @@ def driver_run(url):
     try:
         until=time.monotonic()+15
         while True:
-            try:request(base,'/status');break
+            try:request(base,'/status',stage='status');break
             except Exception:
                 if proc.poll() is not None or time.monotonic()>until:raise RuntimeError('driver startup failed')
                 time.sleep(.2)
-        session=request(base,'/session','POST',{'capabilities':{'alwaysMatch':{'browserName':'chrome','goog:chromeOptions':{'binary':chrome,'args':chrome_args()}}}})['sessionId']
+        session=request(base,'/session','POST',{'capabilities':{'alwaysMatch':{'browserName':'chrome','pageLoadStrategy':'eager','goog:chromeOptions':{'binary':chrome,'args':chrome_args(url)}}}},stage='session')['sessionId']
+        if not isinstance(session,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',session):
+            session=None;raise RuntimeError('invalid session identifier')
         route='/session/'+session
-        request(base,route+'/url','POST',{'url':url})
+        request(base,route+'/url','POST',{'url':url},stage='navigate')
         deadline=time.monotonic()+180
         while time.monotonic()<deadline:
-            result=request(base,route+'/execute/sync','POST',{'script':'return window.__qaReport || null','args':[]})
-            if result is not None:return result
+            result=request(base,route+'/execute/sync','POST',{'script':"return {root:location.href===arguments[0]&&!!document.getElementById('qa-result'),ready:document.readyState,report:window.__qaReport||null}",'args':[url]},stage='execute')
+            if not isinstance(result,dict):raise RuntimeError('invalid browser poll')
+            if result.get('root') is not True and result.get('ready')!='loading':raise RuntimeError('browser did not load expected loopback fixture root')
+            if result.get('root') is True and result.get('report') is not None:return result['report']
             time.sleep(.2)
         raise TimeoutError('synthetic browser report missing')
     finally:
         if session:
-            with contextlib.suppress(Exception):request(base,'/session/'+session,'DELETE')
+            with contextlib.suppress(Exception):request(base,'/session/'+session,'DELETE',stage='delete')
         proc.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):proc.wait(timeout=5)
         if proc.poll() is None:proc.kill()
@@ -152,7 +206,7 @@ def dump_run(url):
     chrome=shutil.which('chromium') or shutil.which('google-chrome')
     if not chrome:raise RuntimeError('no local chromium')
     with tempfile.TemporaryDirectory() as profile:
-        args=chrome_args()+['--user-data-dir='+profile,'--dump-dom','--virtual-time-budget=120000']
+        args=chrome_args(url)+['--user-data-dir='+profile,'--dump-dom','--virtual-time-budget=120000']
         if os.getuid()==0:args+=['--no-sandbox']
         proc=subprocess.run([chrome,*args,url],capture_output=True,timeout=200,check=True)
     parsed=DumpReport();parsed.feed(proc.stdout.decode());return json.loads(parsed.text)
