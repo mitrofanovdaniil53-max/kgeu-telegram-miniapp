@@ -4,7 +4,7 @@ import argparse, contextlib, hashlib, html, http.server, json, os, pathlib, re, 
 from html.parser import HTMLParser
 
 SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes')
-SCRIPT_SHA256 = {'uni-r4-renderer':'6bea44e2b13ddf7a2c9cec1986a3387bdb0620dc3c1df0bee2831832071e91f6','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563'}
+SCRIPT_SHA256 = {'uni-r4-renderer':'7401cb8d4ffb8cf60d95fe2957550bda9ea6475ec5e20f4ac1220d22689f72a4','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563'}
 WIDTHS = (320,390,430,768,1440)
 THEMES = ('light','dark')
 ROOT = pathlib.Path(__file__).resolve().parent

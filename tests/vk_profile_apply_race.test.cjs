@@ -13,6 +13,10 @@ function extract(start, end) {
   return html.slice(from, to).trim();
 }
 
+// Include exact group-generation runtime rather than stubbing the new fence.
+const groupRuntimeSource = extract('  let uniR4GroupGeneration=', '\n  function saveActiveGroup(');
+const normalizeGroupTextSource = extract('  function normalizeGroupText(value)', '\n  }') + '\n  }';
+const updateGroupLabelSource = extract('  function updateGroupLabel()', '\n  }') + '\n  }';
 const saveActiveGroupSource = extract('  function saveActiveGroup(suppressSyncMark)', '\n  if (!activeGroupId)');
 const switchGroupSource = extract('  async function switchGroup(id,name,meta)', '\n  window.kgeuApplySharedProfile =');
 const sharedProfileSource = extract('  window.kgeuApplySharedProfile = async function(profile, expectedLocalGroupChangeVersion)', '\n\n  function bindGroupModal()');
@@ -62,14 +66,18 @@ function createHarness() {
     'function readMeta() { return state.meta; }',
     'function writeMeta(meta) { state.meta = Object.assign({}, meta, { dirtyNotes: [...(meta.dirtyNotes || [])] }); }',
     'function scheduleSync() {}',
-    'function updateGroupLabel() { state.groupLabel = (INSTITUTE_NAME || (activeGroupId === DEFAULT_GROUP_ID ? DEFAULT_INSTITUTE_NAME : \'КГЭУ\')) + \' · \' + GROUP_NAME; }',
+    'let __uniOpenEpoch=0, __uniTeacherEpoch=0, __uniRenderEpoch=0, __uniTeacherStatus="";',
+    groupRuntimeSource,
+    normalizeGroupTextSource,
+    updateGroupLabelSource,
+    'function setBackButton() {}',
     'function toast(message) { state.toasts.push(String(message)); }',
     'function rememberGroup() {}',
     'function isoDate() { return "2026-11-05"; }',
     'function fetchRasp(args) { state.pendingGroups.push(Number(args.idGroup)); const gate = state.gates.get(Number(args.idGroup)); return gate ? gate.promise : Promise.resolve({ groupInfo: { name: "Группа " + args.idGroup } }); }',
-    'function setActiveGroup(id, name) { activeGroupId = Number(id); GROUP_NAME = String(name || "Группа " + id); CACHE_KEY = "kgeu_rasp_vk_v2_" + id; }',
     'function updateStatusLine() {} function closeGroupModal() {} function renderSavedGroups() {} function applyTheme() {} function syncAppearanceControls() {} function render() {} function escapeHtml(value) { return String(value); }',
-    'const document = { getElementById(id) { if (id === "tabs") return { style: {} }; return { innerHTML: "" }; } };',
+    'const nodes = { tabs:{style:{}}, app:{innerHTML:""}, "group-sub":{}, "settings-current-group":{} };',
+    'const document = { getElementById(id) { return nodes[id] || null; } };',
     'async function refresh() {}',
     saveSettingsSource,
     saveActiveGroupSource,
@@ -78,7 +86,7 @@ function createHarness() {
     switchGroupSource,
     sharedProfileSource,
     applyProfileSource,
-    'return { applyProfile, switchGroup, saveSettings, setTheme(value) { settings.theme = value; saveSettings(); }, getState() { return { activeGroupId, GROUP_NAME, INSTITUTE_NAME, settings, meta: state.meta, groupKey: state.groupKey, groupLabel: state.groupLabel, settingsKey: localStorage.getItem(SETTINGS_KEY), applying: window.kgeuSharedSyncApplyingProfile }; } };'
+    'return { applyProfile, switchGroup, saveSettings, setTheme(value) { settings.theme = value; saveSettings(); }, getState() { return { activeGroupId, GROUP_NAME, INSTITUTE_NAME, settings, meta: state.meta, groupKey: state.groupKey, groupLabel: nodes["group-sub"].textContent, settingsGroupLabel: nodes["settings-current-group"].textContent, settingsKey: localStorage.getItem(SETTINGS_KEY), applying: window.kgeuSharedSyncApplyingProfile }; } };'
   ].join('\n');
   const factory = new Function('state', factorySource);
   const api = factory(state);
@@ -146,14 +154,15 @@ test('switching groups resets stale institute metadata and restores the default 
   let current = h.getState();
   assert.equal(current.INSTITUTE_NAME, '');
   assert.equal(current.groupLabel, 'КГЭУ · Other group');
+  assert.equal(current.settingsGroupLabel, 'КГЭУ · Other group');
 
-  h.state.instituteName = 'Another institute';
-  const hDefault = createHarness();
-  hDefault.state.instituteName = 'Another institute';
-  await hDefault.switchGroup(14541, 'М-1-25', { name: 'М-1-25' });
-  current = hDefault.getState();
+  await h.switchGroup(333, 'Third group', { name: 'Third group', institute: 'Another institute' });
+  assert.equal(h.getState().groupLabel, 'Another institute · Third group');
+  await h.switchGroup(14541, 'М-1-25', { name: 'М-1-25' });
+  current = h.getState();
   assert.equal(current.INSTITUTE_NAME, 'ИЦТЭ');
   assert.equal(current.groupLabel, 'ИЦТЭ · М-1-25');
+  assert.equal(current.settingsGroupLabel, 'ИЦТЭ · М-1-25');
 });
 
 test('failed cloud group lookup does not leave the profile storage ahead of the active group', async () => {

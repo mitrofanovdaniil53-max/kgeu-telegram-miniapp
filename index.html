@@ -5362,6 +5362,10 @@ html #uni-week-strip.uni-pill-ready .uni-week-day b:is(.uni-legacy-r4-surface,.u
 
 /* Scoped visual-only correction: keep winter active tab transparent when pill is present. */
 html #tabs.tabs.uni-pill-ready.uni-legacy-r4-surface .tab.active,html.uni-season-winter #tabs.tabs.uni-pill-ready.uni-legacy-r4-surface .tab.active{background:transparent!important;box-shadow:none!important;border-color:transparent!important}
+
+/* Preserve a distinct accessible replacement label in the R4 renderer. */
+.uni-legacy-r4-surface .uni-type .uni-replacement{display:inline-block;margin-inline-start:4px;padding:0 4px;border-radius:4px;background:#ffedd5;color:#9a3412}
+html.tg-dark .uni-legacy-r4-surface .uni-type .uni-replacement,html.vk-dark .uni-legacy-r4-surface .uni-type .uni-replacement{background:#431407;color:#fed7aa}
 </style>
 <style id="uni-r4-personal-layer" media="not all">.personal-form:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){width:min(92vw,440px);max-width:100%;max-height:90dvh;overflow:auto;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:18px;padding:16px;box-sizing:border-box}
 .personal-form label:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){display:grid;gap:6px;margin:12px 0}
@@ -5591,7 +5595,10 @@ html dialog.personal-form[open]:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface
   }}
 @media(prefers-reduced-motion:reduce){html #group-modal[open] > .settings-sheet:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){animation:none!important}
 html #share-modal[open] > .settings-sheet:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){animation:none!important}
-html dialog.personal-form[open]:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){animation:none!important}}</style>
+html dialog.personal-form[open]:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){animation:none!important}}
+@media(max-width:350px){.schedule-shell.uni-legacy-r4-surface > #app:has(.uni-month){margin-inline:-8px;padding-inline:8px;width:auto;min-width:0;box-sizing:border-box;}}
+html .service-page:not(.uni-service-home) .uni-first-entry .service-btn.uni-first-choice:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface *){min-height:72px;box-sizing:border-box;height:auto;}
+</style>
 </head>
 <body>
 <div class="wrap">
@@ -5750,7 +5757,7 @@ html dialog.personal-form[open]:is(.uni-legacy-r4-surface,.uni-legacy-r4-surface
   const live=current?'<div class="uni-live-label"><span class="uni-now-state"><i aria-hidden="true"></i>Идёт сейчас</span><span class="uni-live-countdown"><small>осталось</small><strong>'+Math.max(0,Math.floor(timeMins(l.end)-opts.now))+' мин</strong></span></div>':'';
   const progress=current?'<progress class="uni-live-progress" aria-label="Прогресс занятия" value="'+Math.max(0,opts.now-timeMins(l.start))+'" max="'+Math.max(1,timeMins(l.end)-timeMins(l.start))+'"></progress>':'';
   const controls=opts.canEdit?'<button class="uni-edit-button" type="button" data-uni-edit-key="'+esc(key)+'">'+(l.editId?'Редактировать правку':'Изменить для группы')+'</button>':'';
-  return '<article class="uni-native-card '+esc(l.type||'other')+(current?' uni-live':'')+(opts.month?' uni-month-lesson':'')+(l.cancelled?' uni-cancelled':'')+'" data-lesson-card="1" data-subject="'+esc(l.subject)+'" data-lesson-id="'+esc(lessonId)+'"><div class="uni-lesson-row"><div class="uni-time"><b>'+esc(l.start)+'</b><span>'+esc(l.end)+'</span><em>'+esc(!opts.month&&l.lessonNumber?l.lessonNumber+'-я пара':'')+'</em></div><i class="uni-accent"></i><div class="uni-lesson-info">'+live+(opts.month?'<div class="uni-month-title-line"><div class="card-subject uni-name">'+esc(l.subject)+'</div><div class="uni-type">'+esc(label)+actor+(l.replacement?'<span>↻ Замена</span>':'')+'</div></div>':'<div class="uni-type">'+esc(label)+actor+(l.replacement?'<span>↻ Замена</span>':'')+'</div><div class="card-subject uni-name">'+esc(l.subject)+'</div>')+'<div class="uni-location">'+(l.room?'<b>'+esc(l.room)+'</b>'+old:'')+(l.teacher?teacher:'')+'</div>'+oldTime+'</div></div>'+comments+controls+progress+'</article>';
+  return '<article class="uni-native-card '+esc(l.type||'other')+(current?' uni-live':'')+(opts.month?' uni-month-lesson':'')+(l.cancelled?' uni-cancelled':'')+'" data-lesson-card="1" data-subject="'+esc(l.subject)+'" data-lesson-id="'+esc(lessonId)+'"><div class="uni-lesson-row"><div class="uni-time"><b>'+esc(l.start)+'</b><span>'+esc(l.end)+'</span><em>'+esc(!opts.month&&l.lessonNumber?l.lessonNumber+'-я пара':'')+'</em></div><i class="uni-accent"></i><div class="uni-lesson-info">'+live+(opts.month?'<div class="uni-month-title-line"><div class="card-subject uni-name">'+esc(l.subject)+'</div><div class="uni-type">'+esc(label)+actor+(l.replacement?'<span class="uni-replacement">↻ Замена</span>':'')+'</div></div>':'<div class="uni-type">'+esc(label)+actor+(l.replacement?'<span class="uni-replacement">↻ Замена</span>':'')+'</div><div class="card-subject uni-name">'+esc(l.subject)+'</div>')+'<div class="uni-location">'+(l.room?'<b>'+esc(l.room)+'</b>'+old:'')+(l.teacher?teacher:'')+'</div>'+oldTime+'</div></div>'+comments+controls+progress+'</article>';
  }
  function renderDay(ctx){
   const {date,today,getRaw,logicalKey,project,overlay,officialOnly,settings}=ctx;
