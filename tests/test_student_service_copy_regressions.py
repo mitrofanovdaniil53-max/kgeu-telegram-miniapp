@@ -685,8 +685,12 @@ class StudentServiceDateInputRegressionTest(unittest.TestCase):
             source = (ROOT / relative).read_text(encoding="utf-8")
             date_start = source.index("function serviceDateKey(s)")
             date_end = source.index("\n", date_start)
-            event_start = source.index("function servicePromptEvent()")
+            event_start = source.index("function servicePromptEvent(")
             event_end = source.index("function serviceCompressImage(file)", event_start)
+            editor = re.search(r"^  function uniR4OpenEditor\([\s\S]*?^  }$", source, re.M)[0]
+            vk_commit = re.search(r"^  function uniR4CommitVkEntry\([\s\S]*?^  }$", source, re.M)
+            native_commit = (vk_commit[0] + "\nconst commitNative=fd=>uniR4CommitVkEntry('event',fd);"
+                             if vk_commit else "const commitNative=fd=>servicePromptEvent(fd);")
             script = "\n".join([
                 "const assert = require('node:assert/strict');",
                 "let answers = ['Test event', '2026-02-30'];",
@@ -700,6 +704,10 @@ class StudentServiceDateInputRegressionTest(unittest.TestCase):
                 "function isoDate(){return '2026-11-04';}",
                 source[date_start:date_end],
                 source[event_start:event_end],
+                editor,
+                native_commit,
+                "const document={getElementById:()=>({innerHTML:''})}; function serviceRenderToday(){return '';}; function serviceBind(){}",
+
                 "servicePromptEvent();",
                 "assert.equal(saves, 0);",
                 "assert.equal(serviceData.events.length, 0);",
@@ -710,6 +718,10 @@ class StudentServiceDateInputRegressionTest(unittest.TestCase):
                 "assert.equal(saves, 1);",
                 "assert.equal(serviceData.events[0].date, '2024-02-29');",
                 "assert.equal(serviceData.hostel.social[0].date, '2024-02-29');",
+                "assert.equal(commitNative(new Map([['title','Invalid native'],['date','2026-02-30'],['points','8']])),false);",
+                "assert.equal(saves,1); assert.equal(serviceData.events.length,1); assert.equal(serviceData.hostel.social.length,1);",
+                "assert.equal(commitNative(new Map([['title','Valid native'],['date','2024-02-29'],['points','8']])),true);",
+                "assert.equal(saves,2); assert.equal(serviceData.events[1].date,'2024-02-29'); assert.equal(serviceData.hostel.social[1].date,'2024-02-29');",
                 "console.log('event date validation passed');",
             ]);
             with self.subTest(frontend=relative):
@@ -1253,8 +1265,12 @@ class StudentServiceEventHostelPointsParityTest(unittest.TestCase):
             number_end = source.index("\n", number_start)
             normalize_start = source.index("function serviceNormalizeData(x)")
             normalize_end = source.index("function serviceLoad()", normalize_start)
-            event_start = source.index("function servicePromptEvent()")
+            event_start = source.index("function servicePromptEvent(")
             event_end = source.index("function serviceCompressImage(file)", event_start)
+            editor = re.search(r"^  function uniR4OpenEditor\([\s\S]*?^  }$", source, re.M)[0]
+            vk_commit = re.search(r"^  function uniR4CommitVkEntry\([\s\S]*?^  }$", source, re.M)
+            native_commit = (vk_commit[0] + "\nconst commitNative=fd=>uniR4CommitVkEntry('event',fd);"
+                             if vk_commit else "const commitNative=fd=>servicePromptEvent(fd);")
             script = "\n".join([
                 "const assert = require('node:assert/strict');",
                 "const STUDENT_SERVICE_SCHEMA = 19;",
@@ -1269,6 +1285,10 @@ class StudentServiceEventHostelPointsParityTest(unittest.TestCase):
                 source[number_start:number_end],
                 source[normalize_start:normalize_end],
                 source[event_start:event_end],
+                editor,
+                native_commit,
+                "const document={getElementById:()=>({innerHTML:''})}; function serviceRenderToday(){return '';}; function serviceBind(){}",
+
                 "let serviceData = { events: [], hostel: { social: [] } };",
                 "function serviceSave() { serviceData = serviceNormalizeData(serviceData); }",
                 "servicePromptEvent();",
@@ -1276,6 +1296,9 @@ class StudentServiceEventHostelPointsParityTest(unittest.TestCase):
                 "assert.equal(serviceData.hostel.social.length, 1);",
                 "assert.equal(serviceData.events[0].points, 2);",
                 "assert.equal(serviceData.hostel.social[0].points, 2);",
+                "assert.equal(commitNative(new Map([['title','Native input'],['date','2026-11-07'],['points','3.8']])),true);",
+                "assert.equal(serviceData.events.length,2); assert.equal(serviceData.hostel.social.length,2);",
+                "assert.equal(serviceData.events[1].points,3); assert.equal(serviceData.hostel.social[1].points,3);",
                 "console.log('event and hostel points parity assertions passed');",
             ])
             with self.subTest(frontend=relative):

@@ -128,7 +128,7 @@ for (const month of [false,true]) for (const showTypes of [false,true]) {
 """
                 result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                scoped = re.search(r'<style id="uni-r4-scoped-layer"[^>]*>(.*?)</style>', source, re.S)
+                scoped = re.search(r'<style id="uni-r4-native-compat"[^>]*>(.*?)</style>', source, re.S)
                 self.assertIsNotNone(scoped)
                 # Opaque chip backgrounds remove dependence on the card's
                 # gradient, ordinary/active state, seasonal theme or host tint.
@@ -225,25 +225,323 @@ for (const month of [false,true]) for (const showTypes of [false,true]) {
             "const nodes = {'tabs':{style:{}},'app':{innerHTML:''},'group-sub':{},'settings-current-group':{}};",
             "const document = { getElementById(id) { return nodes[id] || null; } };",
             switch_function,
-            "async function scenario(id, previousInstitute, expectedInstitute, expectedLabel) {",
+            "async function scenario(id, previousInstitute, expectedInstitute, expectedHeader, expectedSettings) {",
             "  activeGroupId = DEFAULT_GROUP_ID; GROUP_NAME = DEFAULT_GROUP_NAME; INSTITUTE_NAME = previousInstitute; CACHE_KEY = 'old';",
             "  allLessons = []; loadedMonths = {}; selectedDate = null; weekAnchor = null; weekSelected = null; teacherView = null; lastUpdated = null;",
             "  const before = uniR4GroupScope();",
             "  await switchGroup(id, '', null);",
             "  assert.equal(INSTITUTE_NAME, expectedInstitute);",
-            "  assert.equal(nodes['group-sub'].textContent, expectedLabel);",
-            "  assert.equal(nodes['settings-current-group'].textContent, expectedLabel);",
+            "  assert.equal(nodes['group-sub'].textContent, expectedHeader);",
+            "  assert.equal(nodes['settings-current-group'].textContent, expectedSettings);",
             "  assert.equal(uniR4GroupCurrent(before), false);",
             "}",
             "(async () => {",
-            "  await scenario(99, 'ИЦТЭ', '', 'КГЭУ · Группа 99');",
-            "  await scenario(DEFAULT_GROUP_ID, 'Другой институт', DEFAULT_INSTITUTE_NAME, 'ИЦТЭ · М-1-25');",
+            "  await scenario(99, 'ИЦТЭ', '', 'Группа 99 · КГЭУ', 'КГЭУ · Группа 99');",
+            "  await scenario(DEFAULT_GROUP_ID, 'Другой институт', DEFAULT_INSTITUTE_NAME, 'М-1-25 · ИЦТЭ', 'ИЦТЭ · М-1-25');",
             "  console.log('VK group institute fallback assertions passed');",
             "})().catch(error => { console.error(error); process.exitCode = 1; });",
         ]);
         result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
         self.assertIn("VK group institute fallback assertions passed", result.stdout)
+
+    def test_tg_header_settings_labels_use_distinct_approved_order(self):
+        source = (ROOT / "index.html").read_text(encoding="utf-8")
+        def extract(marker, closing="\n  }"):
+            a = source.index(marker)
+            b = source.index(closing, a) + len(closing)
+            return source[a:b]
+        constants = re.findall(r"^  const DEFAULT_(?:GROUP_ID|GROUP_NAME|INSTITUTE_NAME) = .*?;$", source, re.M)
+        self.assertEqual(len(constants), 3)
+        script = "\n".join(constants) + "\n" + "\n".join([
+            extract("function decodeRepeated(value, maxPasses)", "\n}"),
+            extract("function headerInstituteLabel()"),
+            extract("function updateGroupLabel()"),
+        ]) + r"""
+const A=require('node:assert/strict');
+const nodes={'group-sub':{},'settings-current-group':{}};
+const document={getElementById:id=>nodes[id]||null};
+let activeGroupId,GROUP_NAME,INSTITUTE_NAME;
+for(const [id,group,institute,header,settings] of [
+ [14541,'М-1-25','','М-1-25 · ИЦТЭ','ИЦТЭ · М-1-25'],
+ [99,'Другой курс','','Другой курс · КГЭУ','КГЭУ · Другой курс'],
+ [99,encodeURIComponent('М-2-25'),encodeURIComponent('Институт'),'М-2-25 · Институт','Институт · М-2-25']
+]){
+ activeGroupId=id;GROUP_NAME=group;INSTITUTE_NAME=institute;
+ updateGroupLabel();
+ A.equal(nodes['group-sub'].textContent,header);
+ A.equal(nodes['settings-current-group'].textContent,settings);
+ A.equal(GROUP_NAME,group);A.equal(INSTITUTE_NAME,institute);
+}
+"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_approved_month_context_hides_only_exact_matching_pair(self):
+        for relative in ("index.html", "apps/vk/index.html"):
+            with self.subTest(frontend=relative):
+                source = (ROOT / relative).read_text(encoding="utf-8")
+                module = re.search(r'<script id="uni-r4-shell-mount">(.*?)</script>', source, re.S)
+                self.assertIsNotNone(module)
+                script = "const window={};\n" + module[1] + r"""
+const A=require('node:assert/strict');
+for(const [sub,context,expected] of [
+ ['М-1-25 · ИЦТЭ','М-1-25 · ИЦТЭ',true],
+ ['М-1-25 · ИЦТЭ','ИЦТЭ · М-1-25',true],
+ ['М-1-25 · ИЦТЭ','М-2-25 · ИЦТЭ',false],
+ ['М-1-25 · ИЦТЭ','ИЦТЭ',false],
+ ['М-1-25 · ИЦТЭ','ИЦТЭ · М-1-25 · другое',false]
+]){
+  let redundant=false;
+  const group={textContent:sub};
+  const p={textContent:context,classList:{add(v){A.equal(v,'uni-redundant-context');redundant=true}}};
+  const header={matches:v=>v==='.uni-month-heading',querySelector:v=>v==='p'?p:null};
+  const app={querySelector:v=>v==='.uni-week-head,.uni-month-heading'?header:null,classList:{toggle(){}}};
+  const slot={hidden:true,replaceChildren(...c){A.deepEqual(c,[header])}};
+  const nodes={'app':app,'uni-header-slot':slot,'group-sub':group};
+  const doc={getElementById:id=>nodes[id]||null,querySelector:()=>null};
+  window.UniR4Shell.mount(doc,'month');
+  A.equal(slot.hidden,false);A.equal(redundant,expected);
+}
+"""
+                result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+    def test_vk_advanced_sync_port_retains_existing_nodes_handlers_and_conflict_visibility(self):
+        source = self.html
+        # The actual persistent node subtree is outside the frequently replaced
+        # app and outside Settings. All twelve old IDs remain unique.
+        app_end=source.index('</main>', source.index('<main id="app"'))
+        port_start=source.index('<aside id="uni-vk-sync-port"')
+        port_end=source.index('</aside>',port_start)
+        modal_start=source.index('<dialog class="modal',port_end)
+        modal_end=source.index('</dialog>',modal_start)
+        self.assertLess(app_end,port_start)
+        self.assertLess(port_end,modal_start)
+        port=source[port_start:port_end]
+        for id in ('shared-sync-section','shared-sync-status','shared-link-code','shared-link-submit','shared-link-state','shared-sync-now','shared-merge-both','shared-force-push','shared-force-pull','shared-sync-feedback','shared-service-section','shared-service-view'):
+            self.assertEqual(source.count('id="'+id+'"'),1)
+            self.assertIn('id="'+id+'"',port)
+            self.assertNotIn('id="'+id+'"',source[modal_start:modal_end])
+        self.assertLess(port.index('id="shared-sync-status"'),port.index('<details'))
+        self.assertLess(port.index('id="shared-sync-feedback"'),port.index('<details'))
+        self.assertIn('id="uni-vk-sync-attention" hidden',source[modal_start:modal_end])
+        self.assertIn('function serviceBind(){\n    uniR4VkSyncDock();',source)
+        self.assertIn('function bindEvents() {\n    uniR4VkSyncDock(true);',source)
+        self.assertIn('function render() {\n    uniR4VkSyncDock(true);',source)
+        def extract(marker):
+            a=source.index(marker)
+            return source[a:source.index("\n  }",a)+4]
+        script="\n".join(extract(marker) for marker in (
+            "function uniR4VkSyncDock(forceHide=false,doc=document)",
+            "function setStatus(message, error)",
+            "function bindControls()",
+        ))+r"""
+const A=require('node:assert/strict');
+let isSync=false,actions=[];
+function control(){return {hidden:false,open:false,textContent:'',value:'',calls:[],addEventListener(k,f){this.calls.push([k,f])}}}
+const ids=['shared-link-submit','shared-sync-now','shared-merge-both','shared-force-push','shared-force-pull','shared-link-code','shared-sync-status','shared-sync-feedback','uni-vk-sync-port','uni-vk-sync-extra','uni-vk-sync-attention'];
+const nodes=Object.fromEntries(ids.map(id=>[id,control()]));
+nodes['uni-vk-sync-attention'].hidden=true;
+const document={getElementById:id=>nodes[id]||null,querySelector:s=>s==='#app .uni-sync-page'&&isSync?{}:null};
+const linkAccount=()=>actions.push('link'),syncNow=x=>actions.push(x),mergeBothVersions=()=>actions.push('merge'),forcePushLocalVersion=()=>actions.push('push'),forcePullCloudVersion=()=>actions.push('pull'),bindSharedServiceEditor=()=>actions.push('editor-bind');
+bindControls();
+const merge=nodes['shared-merge-both'],extra=nodes['uni-vk-sync-extra'],attention=nodes['uni-vk-sync-attention'],port=nodes['uni-vk-sync-port'];
+A.deepEqual(actions,['editor-bind']);
+A.equal(merge.calls.length,1);
+uniR4VkSyncDock();A.equal(port.hidden,true);
+isSync=true;uniR4VkSyncDock();A.equal(port.hidden,false);
+setStatus('Есть конфликт: требуются действия','sync_revision_conflict');
+A.equal(extra.open,true);A.equal(attention.hidden,false);
+A.equal(nodes['shared-sync-status'].textContent,'Есть конфликт: требуются действия');
+A.equal(nodes['shared-sync-feedback'].textContent,'sync_revision_conflict');
+A.deepEqual(actions,['editor-bind']);
+uniR4VkSyncDock(true);A.equal(port.hidden,true);
+isSync=false;uniR4VkSyncDock();A.equal(port.hidden,true);
+isSync=true;uniR4VkSyncDock();A.equal(port.hidden,false);A.equal(extra.open,true);
+A.equal(nodes['shared-merge-both'],merge);A.equal(merge.calls.length,1);
+merge.calls[0][1]();A.deepEqual(actions,['editor-bind','merge']);
+setStatus('Ожидает синхронизации');A.equal(attention.hidden,false);
+setStatus('Облако изменилось во время объединения. Повтори действие.', 'sync_revision_conflict');A.equal(extra.open,true);A.equal(attention.hidden,false);
+setStatus('Записи VK и Telegram объединены. Обе исходные версии сохранены в резервных копиях.');
+A.equal(attention.hidden,true);A.equal(nodes['shared-sync-feedback'].textContent,'');
+A.equal(merge.calls.length,1);A.deepEqual(actions,['editor-bind','merge']);
+"""
+        result=subprocess.run(["node","-e",script],capture_output=True,text=True,check=False)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_settings_routes_activate_real_service_and_invalidate_old_public_render(self):
+        for relative in ("index.html", "apps/vk/index.html"):
+            with self.subTest(frontend=relative):
+                source=(ROOT/relative).read_text(encoding="utf-8")
+                a=source.index("document.querySelectorAll('[data-open-service-view]').forEach(function(button){")
+                b=source.index("\n  });",a)+len("\n  });")
+                handler=source[a:b]
+                script=r"""
+const A=require('node:assert/strict');
+let currentMode='month',__uniRenderEpoch=7,__uniTeacherEpoch=2,__uniOpenEpoch=4,__uniTeacherStatus='loading',teacherView=null;
+let closeCount=0,binds=0,back=[],scrolls=0,markupWrites=[];
+const app={set innerHTML(v){markupWrites.push(v)}};
+const tabs={style:{display:'none'}},close={click(){closeCount++}};
+function button(view){return {view,handlers:[],getAttribute:()=>view,addEventListener(k,f){A.equal(k,'click');this.handlers.push(f)}}}
+const buttons=['sync','data','profile'].map(button);
+const document={getElementById:id=>({app,tabs,'group-close':close})[id]||null,querySelectorAll:s=>s==='[data-open-service-view]'?buttons:[]};
+const serviceRenderSync=()=>'<sync>',serviceRenderData=()=>'<data>',uniR4RenderProfile=()=>'<profile>',serviceBind=()=>{A.equal(currentMode,'service');binds++};
+const setBackButton=v=>back.push(v),window={scrollTo(){scrolls++}};
+""" + handler + r"""
+A(buttons.every(b=>b.handlers.length===1));
+buttons[0].handlers[0]();
+A.equal(__uniRenderEpoch,8);A.equal(currentMode,'service');A.equal(closeCount,1);A.equal(binds,1);
+A.deepEqual(markupWrites,['<sync>']);A.deepEqual(back,[]);
+currentMode='teachers';teacherView={_status:'loading'};tabs.style.display='none';
+buttons[1].handlers[0]();
+A.equal(__uniRenderEpoch,9);A.equal(__uniTeacherEpoch,3);A.equal(__uniOpenEpoch,5);A.equal(__uniTeacherStatus,'');
+A.equal(teacherView,null);A.equal(tabs.style.display,'');A.deepEqual(back,[false]);A.equal(currentMode,'service');
+buttons[2].handlers[0]();
+A.equal(__uniRenderEpoch,10);A.equal(__uniTeacherEpoch,3);A.equal(__uniOpenEpoch,5);
+A.deepEqual(markupWrites,['<sync>','<data>','<profile>']);A.equal(closeCount,3);A.equal(binds,3);A.equal(scrolls,3);
+A.deepEqual(back,[false]);
+"""
+                result=subprocess.run(["node","-e",script],capture_output=True,text=True,check=False)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_native_settings_open_sets_approved_theme_density_winter_and_accessible_focus(self):
+        for relative in ("index.html","apps/vk/index.html"):
+            with self.subTest(frontend=relative):
+                source=(ROOT/relative).read_text(encoding="utf-8")
+                winter=re.search(r'<script id="uni-r4-winter">(.*?)</script>',source,re.S)[1]
+                appearance=re.search(r'<script id="uni-r4-appearance">(.*?)</script>',source,re.S)[1]
+                def extract(marker,end):
+                    a=source.index(marker)
+                    return source[a:source.index(end,a)+len(end)]
+                runtime="\n".join([
+                    extract("function uniR4WinterCtl()","\n}"),
+                    extract("function uniR4WinterPaint()","\n}"),
+                    extract("function uniR4SettingsThemePaint()","\n  }"),
+                    extract("function syncAppearanceControls()","\n  }"),
+                    extract("function openGroupModal()","\n  }"),
+                    extract("function closeGroupModal()","\n  }"),
+                ])
+                fixture=r"""
+Date.now=()=>Date.UTC(2027,0,2,12);
+const A=assert;
+let writes=0,opens=0,closes=0,focuses=0,selectedDirectoryGroup='previous',activeGroupId=14541;
+const storage=new Map();
+const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>{writes++;storage.set(k,String(v));}};
+let settings={theme:'auto',density:'standard',showTypes:true,showBreaks:true,autoRefresh:true};
+const getSystemTheme=()=> 'light',renderSavedGroups=()=>{},renderGroupDirectoryResults=()=>{};
+function node(attrs={}){return {attrs:{...attrs},dataset:{},style:{},checked:false,disabled:false,open:false,hidden:false,textContent:'',classList:{toggle(){},add(){},remove(){}},getAttribute(k){return this.attrs[k]||null},setAttribute(k,v){this.attrs[k]=String(v)},hasAttribute(k){return k in this.attrs},removeAttribute(k){delete this.attrs[k]}}}
+const ids=['group-save','group-id-input','group-name-input','theme-toggle','theme-mode-note','theme-auto-btn','show-teachers-setting','show-rooms-setting','show-types-setting','show-breaks-setting','auto-refresh-setting','winter-preview-enabled','winter-preview-motion','winter-preview-status'];
+const nodes=Object.fromEntries(ids.map(k=>[k,node()]));
+const themes=['auto','light','dark'].map(x=>node({'data-uni-theme':x}));
+const density=['compact','standard','large'].map(x=>{const n=node();n.dataset.density=x;return n});
+const editor=node(),closeButton=node();
+const modal=node({'aria-hidden':'true'});
+modal.querySelector=s=>s==='#group-close'?closeButton:s==='.uni-r7-group-editor'?editor:null;
+modal.showModal=()=>{A.equal(modal.attrs['aria-hidden'],'false');opens++;modal.open=true;modal.attrs.open='';};
+modal.close=()=>{closes++;modal.open=false;delete modal.attrs.open};
+closeButton.focus=opts=>{A.equal(modal.open,true);A.equal(modal.attrs['aria-hidden'],'false');A.equal(opts.preventScroll,true);focuses++;};
+nodes['group-modal']=modal;
+const document={getElementById:id=>nodes[id]||null,querySelectorAll:s=>s==='[data-uni-theme]'?themes:s==='.density-segmented button'?density:[]};
+"""
+                test=r"""
+openGroupModal();
+A.equal(opens,1);A.equal(focuses,1);A.equal(writes,0);A.equal(nodes['group-save'].disabled,true);
+A.deepEqual(themes.map(x=>x.attrs['aria-pressed']),['true','false','false']);
+A.deepEqual(density.map(x=>x.attrs['aria-pressed']),['false','true','false']);
+A.equal(nodes['winter-preview-enabled'].checked,true);A.equal(nodes['winter-preview-motion'].checked,false);
+A.equal(nodes['winter-preview-enabled'].disabled,false);A.equal(nodes['winter-preview-motion'].disabled,false);
+A.match(nodes['winter-preview-status'].textContent,/включена/);
+openGroupModal();A.equal(opens,1);A.equal(focuses,1);
+closeGroupModal();A.equal(closes,1);A.equal(modal.attrs['aria-hidden'],'true');
+openGroupModal();A.equal(opens,2);A.equal(focuses,2);A.equal(writes,0);
+settings.theme='dark';settings.density='large';syncAppearanceControls();
+A.deepEqual(themes.map(x=>x.attrs['aria-pressed']),['false','false','true']);
+A.deepEqual(density.map(x=>x.attrs['aria-pressed']),['false','false','true']);
+"""
+                import json
+                script="const vm=require('node:vm');const assert=require('node:assert/strict');const window={matchMedia:()=>({matches:false})};vm.runInNewContext("+json.dumps(winter+"\n"+appearance+"\n"+fixture+"\n"+runtime+"\n"+test)+",{window,assert});"
+                result=subprocess.run(["node","-e",script],capture_output=True,text=True,check=False)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_native_editor_markup_is_actual_pure_renderer_and_escapes_note_input(self):
+        for relative in ("index.html","apps/vk/index.html"):
+            with self.subTest(frontend=relative):
+                source=(ROOT/relative).read_text(encoding="utf-8")
+                module=re.search(r'<script id="uni-r4-editor-markup">(.*?)</script>',source,re.S)
+                self.assertIsNotNone(module)
+                self.assertNotRegex(module[1],r"\b(?:document|fetch|localStorage|sessionStorage|XMLHttpRequest)\b")
+                self.assertIn("m.innerHTML=M.render(kind,subject,day,vk,kind==='note'?kgeuGetNote(subject):'',R.esc)",source)
+                self.assertIn("if(!uniR4GroupCurrent(scope))",source)
+                script="const window={};\n"+module[1]+r"""
+const A=require('node:assert/strict');
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+for(const vk of [false,true])for(const kind of ['task','deadline','event','note','custom-note']){
+ const html=window.UniR4EditorMarkup.render(kind,'<subject>','2027-01-03',vk,'</textarea><img src=x onerror=oops>',esc);
+ A(html.startsWith('<form class="personal-editor">'));
+ A(html.includes('id="p-form-msg"'));A(html.includes('type="submit" class="service-btn primary"'));
+ A(!html.includes('<img src=x'));A(!html.includes('<subject>'));
+ if(kind==='note'){A(html.includes('&lt;subject&gt;'));A(html.includes('&lt;/textarea&gt;&lt;img src=x onerror=oops&gt;'))}
+ if(kind==='task'){A(html.includes('type="date" >'));A(html.includes('name="title" maxlength="'+(vk?'180':'500')+'" required'))}
+ if(kind==='deadline'||kind==='event'){A(html.includes('required value="2027-01-03"'))}
+ if(kind==='event'){A(html.includes('name="points"'));A.equal(html.includes('<summary>Дополнительно</summary>'),vk)}
+ if(kind==='custom-note')A(html.includes('id="p-note-subject"'));
+}
+A.equal(window.UniR4EditorMarkup.render('task','','x" onclick="oops',true,'',esc),'');
+A.equal(window.UniR4EditorMarkup.render('unknown','','2027-01-03',false,'',esc),'');
+"""
+                result=subprocess.run(["node","-e",script],capture_output=True,text=True,check=False)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+
+    def test_reminder_renderer_keeps_literal_text_and_unknown_recovery_on_fallback(self):
+        for relative,platform in (("index.html","tg"),("apps/vk/index.html","vk")):
+            with self.subTest(frontend=relative):
+                source=(ROOT/relative).read_text(encoding="utf-8")
+                renderer=re.search(r'<script id="uni-r4-renderer">(.*?)</script>',source,re.S)[1]
+                routes=re.search(r'<script id="uni-r4-personal-routes">(.*?)</script>',source,re.S)[1]
+                layer=re.search(r'^  function uniR4RemindersLayer\([\s\S]*?^  }$',source,re.M)[0]
+                moscow=re.search(r'^  function serviceMoscowTodayKey\([\s\S]*?^  }$',source,re.M)
+                fixture=r"""
+const A=assert,UNI_R4_VK=platform==='vk';
+const fixed=Date.UTC(2027,0,2,21,30),RealDate=Date;
+Date=class extends RealDate{constructor(...a){super(...(a.length?a:[fixed]))}static now(){return fixed}};
+let telegramRemindersLoading=false,telegramRemindersLoaded=true,telegramRemindersError='',vkPersonalRemindersState='ready',vkPersonalRemindersError='';
+const rows=[{id:'one',title:'literal data-p-action= remains',date:'2027-01-03',time:'10:00',note:'literal data-p-reminder-delete= remains'}];
+let telegramReminders=rows,vkPersonalReminders=rows;
+let uniR4ReminderUnknown=false,uniR4ReminderReview=false,uniR4ReminderScope='synthetic-A',uniR4ReminderWrite=false,uniR4ReminderRefreshing=false;
+let fallbackCalls=0,scopeChecks=0,changeScope=false;
+const serviceData={tasks:[],deadlines:[],events:[],reminders:{enabled:true}};
+const isoDate=()=> '2027-01-02',serviceReminderItems=()=>[];
+const serviceRenderRemindersLegacy=()=>{fallbackCalls++;return '<div class="service-page"><section>Fallback '+rows.length+'</section></div>'};
+const uniR4ReminderCurrentScope=()=>{scopeChecks++;if(changeScope){rows.splice(0);uniR4ReminderReview=false;return false}return true};
+"""
+                test=r"""
+let html=uniR4RemindersLayer(null);
+A.equal(fallbackCalls,0);
+A(html.includes('literal data-p-action= remains'));A(html.includes('literal data-p-reminder-delete= remains'));
+A(html.includes('min="2027-01-03"'));
+A(html.includes(UNI_R4_VK?'data-vk-reminder-delete="one"':'data-reminder-delete="one"'));
+uniR4ReminderUnknown=true;uniR4ReminderReview=true;
+html=uniR4RemindersLayer(null);A.equal(fallbackCalls,0);
+A(html.includes('Результат не подтверждён'));A(html.includes('data-r4-reminder-review'));A(html.includes('data-r4-reminder-refresh'));
+const Q=window.UNIPersonalRoutes;window.UNIPersonalRoutes=null;
+html=uniR4RemindersLayer(null);A.equal(fallbackCalls,1);A(html.includes('data-r4-reminder-refresh'));A(html.includes('data-r4-reminder-review'));
+changeScope=true;
+html=uniR4RemindersLayer(null);A.equal(fallbackCalls,2);A(html.includes('Fallback 0'));A(html.includes('data-r4-reminder-refresh'));A(!html.includes('data-r4-reminder-review'));A(scopeChecks>=3);
+window.UNIPersonalRoutes=Q;
+html=uniR4RemindersLayer(null);A(!html.includes('literal data-p-action= remains'));A(html.includes('data-r4-reminder-refresh'));A(!html.includes('data-r4-reminder-review'));
+"""
+                import json
+                js=renderer+"\n"+routes+"\n"+fixture+"\n"+(moscow[0] if moscow else "")+"\n"+layer+"\n"+test
+                script="const vm=require('node:vm');const assert=require('node:assert/strict');vm.runInNewContext("+json.dumps(js)+",{window:{},assert,platform:"+json.dumps(platform)+"});"
+                result=subprocess.run(["node","-"],input=script,capture_output=True,text=True,check=False)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
 
 
 if __name__ == "__main__":

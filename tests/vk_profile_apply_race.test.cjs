@@ -153,15 +153,15 @@ test('switching groups resets stale institute metadata and restores the default 
   await h.switchGroup(222, 'Other group', { name: 'Other group' });
   let current = h.getState();
   assert.equal(current.INSTITUTE_NAME, '');
-  assert.equal(current.groupLabel, 'КГЭУ · Other group');
+  assert.equal(current.groupLabel, 'Other group · КГЭУ');
   assert.equal(current.settingsGroupLabel, 'КГЭУ · Other group');
 
   await h.switchGroup(333, 'Third group', { name: 'Third group', institute: 'Another institute' });
-  assert.equal(h.getState().groupLabel, 'Another institute · Third group');
+  assert.equal(h.getState().groupLabel, 'Third group · Another institute');
   await h.switchGroup(14541, 'М-1-25', { name: 'М-1-25' });
   current = h.getState();
   assert.equal(current.INSTITUTE_NAME, 'ИЦТЭ');
-  assert.equal(current.groupLabel, 'ИЦТЭ · М-1-25');
+  assert.equal(current.groupLabel, 'М-1-25 · ИЦТЭ');
   assert.equal(current.settingsGroupLabel, 'ИЦТЭ · М-1-25');
 });
 
