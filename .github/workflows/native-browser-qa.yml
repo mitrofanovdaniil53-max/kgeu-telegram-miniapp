@@ -6,7 +6,7 @@ on:
     paths:
       - 'index.html'
       - 'apps/vk/index.html'
-      - 'qa/native-browser/**'
+      - '.github/qa/native-browser/**'
       - '.github/workflows/native-browser-qa.yml'
 permissions:
   contents: read
@@ -21,4 +21,4 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
       - name: Synthetic layout using runner's installed browser only
-        run: python3 qa/native-browser/browser_qa.py --root . --driver
+        run: python3 .github/qa/native-browser/browser_qa.py --root . --driver
