@@ -2374,10 +2374,66 @@ html.vk-light .kgeu-note-icon { color:#667085; }
 
   // ——— VK Mini Apps ———
   const vkBridge = window.vkBridge || window.VKBridge;
+  // Temporary local VK startup observer; no additional platform request.
+  const uniVkStartupProbe0201 = (() => {
+    const expires = 1798878180000;
+    let state = 'N1-SDK', started = 0, taps = 0, first = 0, used = false, modal = null;
+    const enabled = () => expires > 0 && Date.now() < expires;
+    const visible = () => document.visibilityState === 'visible';
+    const snapshot = () => state === 'N1-PENDING' ? (Date.now() - started >= 5000 ? 'N1-VKI-TIME' : 'N1-VKI-PENDING') : state;
+    function close() {
+      if (!modal) return;
+      const d = modal; modal = null;
+      try { d.close(); } catch (_) {}
+      try { d.remove(); } catch (_) {}
+    }
+    function open() {
+      if (used || !enabled() || !visible()) return;
+      used = true;
+      try {
+        const d = document.createElement('dialog');
+        d.setAttribute('aria-label', 'Проверка запуска VK');
+        d.style.cssText = 'max-width:320px;width:calc(100% - 32px);border:0;border-radius:16px;padding:20px;background:#fff;color:#111;box-shadow:0 12px 48px #0005';
+        const t = document.createElement('p'); t.textContent = 'Проверка запуска VK. Только локальный код результата.';
+        const out = document.createElement('p'); out.textContent = 'Нажмите кнопку.'; out.setAttribute('aria-live', 'polite');
+        const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Показать результат';
+        const end = document.createElement('button'); end.type = 'button'; end.textContent = 'Закрыть';
+        button.style.cssText = end.style.cssText = 'min-height:44px;margin:4px;padding:8px 12px';
+        button.addEventListener('click', e => {
+          if (!e.isTrusted || !enabled() || !visible() || modal !== d) { close(); return; }
+          out.textContent = snapshot(); button.disabled = true;
+        });
+        end.addEventListener('click', close); d.addEventListener('close', close);
+        d.append(t, out, button, end); document.body.appendChild(d); modal = d; d.showModal();
+      } catch (_) { close(); }
+    }
+    if (enabled()) {
+      try {
+        const title = document.querySelector('.topbar .brand h1');
+        title?.addEventListener('click', e => {
+          if (!e.isTrusted || used || !enabled() || !visible()) return;
+          const now = Date.now(); if (!first || now - first > 6000) { first = now; taps = 0; }
+          if (++taps === 7) open();
+        });
+        document.addEventListener('visibilitychange', () => { if (!visible()) { used = true; close(); } });
+        window.addEventListener('pagehide', () => { used = true; close(); });
+        setTimeout(() => { used = true; close(); }, Math.max(0, expires - Date.now()));
+      } catch (_) {}
+    }
+    return Object.freeze({
+      begin() { if (enabled()) { state = 'N1-PENDING'; started = Date.now(); } },
+      finish(result) { if (enabled()) { try { state = result?.result === true ? 'N1-OK' : 'N1-VKI'; } catch (_) { state = 'N1-VKI'; } } },
+      fail() { if (enabled() && state === 'N1-PENDING') state = 'N1-VKI'; }
+    });
+  })();
   const Platform = {
     async init() {
-      try { if (vkBridge && typeof vkBridge.send === 'function') await vkBridge.send('VKWebAppInit'); }
-      catch (e) { console.warn('VK Bridge init unavailable:', e); }
+      try { if (vkBridge && typeof vkBridge.send === 'function') {
+        try { uniVkStartupProbe0201.begin(); } catch (_) {}
+        const startupResult = await vkBridge.send('VKWebAppInit');
+        try { uniVkStartupProbe0201.finish(startupResult); } catch (_) {}
+      } }
+      catch (e) { try { uniVkStartupProbe0201.fail(); } catch (_) {} console.warn('VK Bridge init unavailable:', e); }
     },
     async shareLink(link) {
       try {
