@@ -1,0 +1,24 @@
+name: UNI synthetic native browser QA
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'index.html'
+      - 'apps/vk/index.html'
+      - 'qa/native-browser/**'
+      - '.github/workflows/native-browser-qa.yml'
+permissions:
+  contents: read
+jobs:
+  layout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout candidate merge ref, read only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Synthetic layout using runner's installed browser only
+        run: python3 qa/native-browser/browser_qa.py --root . --driver
