@@ -128,7 +128,7 @@ for (const month of [false,true]) for (const showTypes of [false,true]) {
 """
                 result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                scoped = re.search(r'<style id="uni-r4-scoped-layer"[^>]*>(.*?)</style>', source, re.S)
+                scoped = re.search(r'<style id="uni-r4-native-compat"[^>]*>(.*?)</style>', source, re.S)
                 self.assertIsNotNone(scoped)
                 # Opaque chip backgrounds remove dependence on the card's
                 # gradient, ordinary/active state, seasonal theme or host tint.
@@ -225,25 +225,88 @@ for (const month of [false,true]) for (const showTypes of [false,true]) {
             "const nodes = {'tabs':{style:{}},'app':{innerHTML:''},'group-sub':{},'settings-current-group':{}};",
             "const document = { getElementById(id) { return nodes[id] || null; } };",
             switch_function,
-            "async function scenario(id, previousInstitute, expectedInstitute, expectedLabel) {",
+            "async function scenario(id, previousInstitute, expectedInstitute, expectedHeader, expectedSettings) {",
             "  activeGroupId = DEFAULT_GROUP_ID; GROUP_NAME = DEFAULT_GROUP_NAME; INSTITUTE_NAME = previousInstitute; CACHE_KEY = 'old';",
             "  allLessons = []; loadedMonths = {}; selectedDate = null; weekAnchor = null; weekSelected = null; teacherView = null; lastUpdated = null;",
             "  const before = uniR4GroupScope();",
             "  await switchGroup(id, '', null);",
             "  assert.equal(INSTITUTE_NAME, expectedInstitute);",
-            "  assert.equal(nodes['group-sub'].textContent, expectedLabel);",
-            "  assert.equal(nodes['settings-current-group'].textContent, expectedLabel);",
+            "  assert.equal(nodes['group-sub'].textContent, expectedHeader);",
+            "  assert.equal(nodes['settings-current-group'].textContent, expectedSettings);",
             "  assert.equal(uniR4GroupCurrent(before), false);",
             "}",
             "(async () => {",
-            "  await scenario(99, 'ИЦТЭ', '', 'КГЭУ · Группа 99');",
-            "  await scenario(DEFAULT_GROUP_ID, 'Другой институт', DEFAULT_INSTITUTE_NAME, 'ИЦТЭ · М-1-25');",
+            "  await scenario(99, 'ИЦТЭ', '', 'Группа 99 · КГЭУ', 'КГЭУ · Группа 99');",
+            "  await scenario(DEFAULT_GROUP_ID, 'Другой институт', DEFAULT_INSTITUTE_NAME, 'М-1-25 · ИЦТЭ', 'ИЦТЭ · М-1-25');",
             "  console.log('VK group institute fallback assertions passed');",
             "})().catch(error => { console.error(error); process.exitCode = 1; });",
         ]);
         result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
         self.assertIn("VK group institute fallback assertions passed", result.stdout)
+
+    def test_tg_header_settings_labels_use_distinct_approved_order(self):
+        source = (ROOT / "index.html").read_text(encoding="utf-8")
+        def extract(marker, closing="\n  }"):
+            a = source.index(marker)
+            b = source.index(closing, a) + len(closing)
+            return source[a:b]
+        constants = re.findall(r"^  const DEFAULT_(?:GROUP_ID|GROUP_NAME|INSTITUTE_NAME) = .*?;$", source, re.M)
+        self.assertEqual(len(constants), 3)
+        script = "\n".join(constants) + "\n" + "\n".join([
+            extract("function decodeRepeated(value, maxPasses)", "\n}"),
+            extract("function headerInstituteLabel()"),
+            extract("function updateGroupLabel()"),
+        ]) + r"""
+const A=require('node:assert/strict');
+const nodes={'group-sub':{},'settings-current-group':{}};
+const document={getElementById:id=>nodes[id]||null};
+let activeGroupId,GROUP_NAME,INSTITUTE_NAME;
+for(const [id,group,institute,header,settings] of [
+ [14541,'М-1-25','','М-1-25 · ИЦТЭ','ИЦТЭ · М-1-25'],
+ [99,'Другой курс','','Другой курс · КГЭУ','КГЭУ · Другой курс'],
+ [99,encodeURIComponent('М-2-25'),encodeURIComponent('Институт'),'М-2-25 · Институт','Институт · М-2-25']
+]){
+ activeGroupId=id;GROUP_NAME=group;INSTITUTE_NAME=institute;
+ updateGroupLabel();
+ A.equal(nodes['group-sub'].textContent,header);
+ A.equal(nodes['settings-current-group'].textContent,settings);
+ A.equal(GROUP_NAME,group);A.equal(INSTITUTE_NAME,institute);
+}
+"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_approved_month_context_hides_only_exact_matching_pair(self):
+        for relative in ("index.html", "apps/vk/index.html"):
+            with self.subTest(frontend=relative):
+                source = (ROOT / relative).read_text(encoding="utf-8")
+                module = re.search(r'<script id="uni-r4-shell-mount">(.*?)</script>', source, re.S)
+                self.assertIsNotNone(module)
+                script = "const window={};\n" + module[1] + r"""
+const A=require('node:assert/strict');
+for(const [sub,context,expected] of [
+ ['М-1-25 · ИЦТЭ','М-1-25 · ИЦТЭ',true],
+ ['М-1-25 · ИЦТЭ','ИЦТЭ · М-1-25',true],
+ ['М-1-25 · ИЦТЭ','М-2-25 · ИЦТЭ',false],
+ ['М-1-25 · ИЦТЭ','ИЦТЭ',false],
+ ['М-1-25 · ИЦТЭ','ИЦТЭ · М-1-25 · другое',false]
+]){
+  let redundant=false;
+  const group={textContent:sub};
+  const p={textContent:context,classList:{add(v){A.equal(v,'uni-redundant-context');redundant=true}}};
+  const header={matches:v=>v==='.uni-month-heading',querySelector:v=>v==='p'?p:null};
+  const app={querySelector:v=>v==='.uni-week-head,.uni-month-heading'?header:null,classList:{toggle(){}}};
+  const slot={hidden:true,replaceChildren(...c){A.deepEqual(c,[header])}};
+  const nodes={'app':app,'uni-header-slot':slot,'group-sub':group};
+  const doc={getElementById:id=>nodes[id]||null,querySelector:()=>null};
+  window.UniR4Shell.mount(doc,'month');
+  A.equal(slot.hidden,false);A.equal(redundant,expected);
+}
+"""
+                result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 
 if __name__ == "__main__":

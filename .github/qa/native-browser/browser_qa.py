@@ -3,8 +3,10 @@
 import argparse, contextlib, hashlib, html, http.server, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, zipfile
 from html.parser import HTMLParser
 
-SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes')
-SCRIPT_SHA256 = {'uni-r4-renderer':'7401cb8d4ffb8cf60d95fe2957550bda9ea6475ec5e20f4ac1220d22689f72a4','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563'}
+SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes', 'uni-r4-winter', 'uni-r4-shell-mount')
+SCRIPT_SHA256 = {'uni-r4-renderer':'7401cb8d4ffb8cf60d95fe2957550bda9ea6475ec5e20f4ac1220d22689f72a4','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563','uni-r4-winter':'c9ddade9b86a337d4ca41b3dfdb3fb4db9ec819a192ca547956b1729a540e1ec','uni-r4-shell-mount':'55cd86379336d7caf3a8747f0c386d7c282ac07e22b88be19ca2c770da73df33'}
+APPROVED_PRIMARY={'tg':'d935b0212fa7980137fd2d139be713ddf2b2f1982e0e0767ccf64d62e694c254','vk':'1c760356a8a4d5bbabe9ddb3892e9c65437332431d4da876eaa15143506336b8'}
+APPROVED_LAYERS={'uni-r4-approved-group':'ff5bb4c87cc606ec7e9534465914f3cde3bcf19f2a7bfae562abde4f947414db','uni-r4-personal-layer':'04caef455760a3f9fd5f0732dbf9bab717676791c646f7fbf6d4794213c60b0e','uni-r4-approved-appearance':'0ebe9da8b637a595dd0a3a5e8d6d28e6b10ea30a507778c49f7e51b9f8876949'}
 WIDTHS = (320,390,430,768,1440)
 THEMES = ('light','dark')
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -28,34 +30,114 @@ class Candidate(HTMLParser):
                 if set(attrs)-{'id','media'} or re.search(r'@import|https?:|<\s*/?style',content,re.I): raise ValueError('external/unsafe CSS marker')
                 if any(not x.strip().strip(chr(34)+chr(39)).lower().startswith('data:') for x in re.findall(r'url\(([^)]*)\)',content,re.I)): raise ValueError('non-data CSS URL')
                 if attrs.get('id') in ('uni-r4-scoped-layer','uni-r4-personal-layer'):
-                    if attrs.get('media')!='not all': raise ValueError('unexpected candidate CSS gate')
-                    attrs.pop('media')
+                    if attrs.get('media')!='all': raise ValueError('full-shell gate: approved primary CSS must already be active')
                 self.styles.append((attrs,content))
             elif attrs.get('id') in SCRIPT_IDS:
                 key=attrs['id']
-                if set(attrs)!={'id'} or key in self.scripts or DANGEROUS.search(content) or re.search(r'https?:|</script',content,re.I) or hashlib.sha256(content.encode()).hexdigest()!=SCRIPT_SHA256[key]:
+                # SVG namespace identifier is not a request destination; only the
+                # exact pinned winter script may contain its two createElementNS literals.
+                checked=content.replace('http://www.w3.org/2000/svg','') if key=='uni-r4-winter' and content.count('http://www.w3.org/2000/svg')==2 else content
+                if set(attrs)!={'id'} or key in self.scripts or DANGEROUS.search(checked) or re.search(r'https?:|</script',checked,re.I) or hashlib.sha256(content.encode()).hexdigest()!=SCRIPT_SHA256[key]:
                     raise ValueError('renderer allowlist failed: '+key)
                 self.scripts[key]=content
-    def verify(self):
-        if set(self.scripts)!=set(SCRIPT_IDS):raise ValueError('candidate renderer missing')
-        for key in ('uni-r4-scoped-layer','uni-r4-personal-layer'):
-            if sum(a.get('id')==key for a,_ in self.styles)!=1: raise ValueError('missing/duplicate CSS '+key)
+    def verify(self,platform):
+        if set(self.scripts)!=set(SCRIPT_IDS):raise ValueError('full-shell gate: candidate pure renderer/mount missing')
+        expected={'uni-r4-scoped-layer':APPROVED_PRIMARY[platform],**APPROVED_LAYERS}
+        for key,digest in expected.items():
+            items=[css for a,css in self.styles if a.get('id')==key]
+            if len(items)!=1 or hashlib.sha256(items[0].encode()).hexdigest()!=digest:raise ValueError('full-shell gate: approved CSS digest mismatch '+key)
+        if sum(a.get('id')=='uni-r4-native-compat' for a,_ in self.styles)!=1:raise ValueError('full-shell gate: native compatibility style missing/duplicate')
+
+VOID={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+DROP={'script','style','iframe','object','embed','link','meta','base','audio','video','source','track','foreignobject','noscript'}
+class ShellMarkup(HTMLParser):
+    # Extract the candidate's actual static body, preserving structure/visible markup.
+    # No synthetic wrappers; executable/external elements and links are inert.
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.html_attrs=None;self.body_attrs=None;self.inbody=False;self.skip=[];self.parts=[];self.ids={};self.classes=set()
+    @staticmethod
+    def clean(attrs,tag):
+        out=[]
+        for k,v in attrs:
+            if k.startswith('on') or k in {'srcset','action','formaction','autofocus','target','ping','poster','background','integrity','nonce'}:continue
+            if v is None:out.append(k);continue
+            if k in {'href','xlink:href'}:
+                if tag=='a':v='#'
+                elif not v.startswith('#'):continue
+            elif k=='src':
+                if tag!='img' or not re.match(r'^data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$',v):continue
+            elif k=='style' and re.search(r'url\s*\(|@import|expression\s*\(|javascript:',v,re.I):raise ValueError('unsafe inline style in shell')
+            elif re.search(r'https?:|javascript:|^//',v,re.I):continue
+            out.append(k+'="'+html.escape(v,quote=True)+'"')
+        return (' '+' '.join(out)) if out else ''
+    def handle_starttag(self,t,a):
+        if t=='html' and self.html_attrs is None:self.html_attrs=dict(a);return
+        if t=='body' and self.body_attrs is None:self.body_attrs=dict(a);self.inbody=True;return
+        if not self.inbody:return
+        if self.skip:
+            if t not in VOID:self.skip.append(t)
+            return
+        if t in DROP:
+            if t not in VOID:self.skip.append(t)
+            return
+        attrs=dict(a);self.parts.append('<'+t+self.clean(a,t)+'>')
+        if attrs.get('id'):self.ids[attrs['id']]=self.ids.get(attrs['id'],0)+1
+        self.classes.update((attrs.get('class') or '').split())
+    def handle_startendtag(self,t,a):
+        self.handle_starttag(t,a)
+        if t not in VOID:self.handle_endtag(t)
+    def handle_endtag(self,t):
+        if self.skip:
+            if t==self.skip[-1]:self.skip.pop()
+            return
+        if t=='body':self.inbody=False;return
+        if self.inbody and t not in VOID:self.parts.append('</'+t+'>')
+    def handle_data(self,d):
+        if self.inbody and not self.skip:self.parts.append(html.escape(d,quote=False))
+    def handle_entityref(self,n):
+        if self.inbody and not self.skip:self.parts.append('&'+n+';')
+    def handle_charref(self,n):
+        if self.inbody and not self.skip:self.parts.append('&#'+n+';')
+    def verify(self,platform):
+        tokens=(self.html_attrs or {}).get('class','').split()
+        if 'uni-rc2' not in tokens or platform+'-light' not in tokens:raise ValueError('full-shell gate: actual root is not approved UNI theme')
+        if self.body_attrs is None:raise ValueError('full-shell gate: body missing')
+        for ident in ('app','tabs','status-line','status-text','uni-header-slot'):
+            if self.ids.get(ident)!=1:raise ValueError('full-shell gate: actual required shell element missing/duplicate '+ident)
+        for cls in ('wrap','top-shell','topbar','schedule-shell','kgeu-footer','author-brand','uni-r7-teacher-sub'):
+            if cls not in self.classes:raise ValueError('full-shell gate: actual required shell class missing '+cls)
+        return ''.join(self.parts)
 
 def parse_candidate(blob):
-    p=Candidate();p.feed(blob.decode('utf-8'));p.close();p.verify();return p
+    source=blob.decode('utf-8')
+    shell=ShellMarkup();shell.feed(source);shell.close()
+    classes=(shell.html_attrs or {}).get('class','').split()
+    if 'tg-light' in classes and 'vk-light' not in classes:platform='tg'
+    elif 'vk-light' in classes and 'tg-light' not in classes:platform='vk'
+    else:raise ValueError('full-shell gate: actual provider root missing/ambiguous')
+    shell.verify(platform)
+    p=Candidate();p.feed(source);p.close();p.verify(platform)
+    p.shell=shell;p.platform=platform;return p
 
 def child(p, platform, theme, nonce, fixture):
     n=html.escape(nonce)
     styles=[]
     for attrs,css in p.styles:
-        # Keep style-node order and original media (except gated R4 layers).
+        # Keep exact style-node order and actual media gates; no fixture activation.
         at=''.join(' '+k+'="'+html.escape(attrs[k],quote=True)+'"' for k in ('id','media') if k in attrs)
         styles.append('<style'+at+'>'+css+'</style>')
     scripts=[]
     for key in SCRIPT_IDS:
         scripts.append('<script nonce="'+n+'" id="'+key+'">'+p.scripts[key]+'</script>')
     trap="""'use strict';for(const k of ['fetch','XMLHttpRequest','WebSocket','EventSource','Worker','SharedWorker'])Object.defineProperty(window,k,{value:function(){throw Error('network/worker held in fixture')},configurable:false,writable:false});Object.defineProperty(navigator,'sendBeacon',{value:function(){throw Error('network held in fixture')},configurable:false,writable:false});"""
-    return '<!doctype html><html lang="ru" class="'+platform+'-'+theme+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">'+''.join(styles)+'</head><body><main class="wrap uni-legacy-r4-surface"><div class="schedule-shell uni-legacy-r4-surface"><div id="app" class="uni-legacy-r4-surface"></div></div></main><script nonce="'+n+'">'+trap+'</script>'+''.join(scripts)+'<script nonce="'+n+'">'+fixture+'</script></body></html>'
+    if platform!=p.platform:raise ValueError('provider/actual shell mismatch')
+    attrs=dict(p.shell.html_attrs);classes=attrs.get('class','').split()
+    # Theme set is the only synthetic shell adjustment. Actual approved root, body
+    # and shell classes are retained, never injected to make a candidate pass.
+    attrs['class']=' '.join(platform+'-'+theme if x==platform+'-light' else x for x in classes)
+    shell=p.shell.verify(platform)
+    return '<!doctype html><html'+ShellMarkup.clean(attrs.items(),'html')+'><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer">'+''.join(styles)+'</head><body'+ShellMarkup.clean(p.shell.body_attrs.items(),'body')+'>'+shell+'<script nonce="'+n+'">'+trap+'</script>'+''.join(scripts)+'<script nonce="'+n+'">'+fixture+'</script></body></html>'
 
 def outer(nonce):
     combos=[[p,t,w] for p in ('tg','vk') for t in THEMES for w in WIDTHS]
@@ -224,6 +306,7 @@ def main():
         with zipfile.ZipFile(a.v2_zip) as z: blobs={p:z.read(f) for p,f in [('tg','index.html'),('vk','apps/vk/index.html')]}
     else:blobs={p:(a.root/f).read_bytes() for p,f in [('tg','index.html'),('vk','apps/vk/index.html')]}
     candidates={p:parse_candidate(b) for p,b in blobs.items()}
+    if any(c.platform!=p for p,c in candidates.items()):raise SystemExit('provider root mismatch')
     for p,c in candidates.items():print(p,'source SHA256',hashlib.sha256(blobs[p]).hexdigest(),'styles',len(c.styles),'renderer blocks',len(c.scripts))
     if a.static:return
     with serve(candidates) as url: report=driver_run(url) if a.driver else dump_run(url)
@@ -233,7 +316,7 @@ def main():
     failures=[];total=0
     for r in report:
         checks=r.get('results',[])
-        if len(checks)<100:failures.append((r['platform'],r['theme'],r['expected'],'missing checks',len(checks)))
+        if len(checks)<129:failures.append((r['platform'],r['theme'],r['expected'],'missing checks',len(checks)))
         total+=len(checks)
         for c in checks:
             if c.get('ok') is not True:failures.append((r['platform'],r['theme'],r['expected'],c.get('screen'),c.get('check'),c.get('details')))
