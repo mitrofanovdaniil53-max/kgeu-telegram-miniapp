@@ -26,6 +26,7 @@ const render = async (name, html, checks)=>{
    await new Promise(resolve=>setTimeout(resolve,200));
    shellChecks(name,mode);
  }
+ if(name.startsWith('hostel-'))hostelChipChecks();
  check(window.innerWidth===expected,'expected viewport',{expected,actual:window.innerWidth});
  check(document.documentElement.scrollWidth<=document.documentElement.clientWidth+1,'document horizontal overflow',{scroll:document.documentElement.scrollWidth,width:document.documentElement.clientWidth});
  check(app.scrollWidth<=app.clientWidth+1,'app horizontal overflow',{scroll:app.scrollWidth,width:app.clientWidth});
@@ -41,6 +42,27 @@ function shown(e){return !!e&&e.getClientRects().length>0&&!e.closest('[hidden]'
 function rect(e){return e.getBoundingClientRect()}
 function rgbaTransparent(v){return v==='rgba(0, 0, 0, 0)'||v==='transparent'}
 function colorValue(token){const e=document.createElement('span');e.style.cssText='position:absolute;visibility:hidden;pointer-events:none;color:'+token;document.body.append(e);const v=getComputedStyle(e).color;e.remove();return v}
+function tokenPaint(property,token){
+ const e=document.createElement('span');e.style.position='absolute';e.style.visibility='hidden';e.style.pointerEvents='none';e.style.setProperty(property,token);document.body.append(e);const c=getComputedStyle(e),v={backgroundColor:c.backgroundColor,backgroundImage:c.backgroundImage,boxShadow:c.boxShadow};e.remove();return v;
+}
+function serviceAllLinkChecks(){
+ const root=getComputedStyle(document.documentElement),links=[...document.querySelectorAll('#app .uni-service-home .service-section-title > .service-btn[data-study-target]')];
+ check(links.length===2&&links.every(e=>shown(e)&&e.textContent.trim()==='Все'),'cascade exact two visible service All links');
+ const color=colorValue(root.getPropertyValue('--uni-acct').trim());
+ for(const e of links){const c=getComputedStyle(e),target=e.getAttribute('data-study-target');
+  check(c.backgroundImage==='none'&&rgbaTransparent(c.backgroundColor)&&c.boxShadow==='none','cascade '+target+' All transparent and no chip shadow',{image:c.backgroundImage,color:c.backgroundColor,shadow:c.boxShadow});
+  check(c.color===color&&[c.borderTopWidth,c.borderRightWidth,c.borderBottomWidth,c.borderLeftWidth].every(x=>parseFloat(x)===0),'cascade '+target+' All approved accent and no border',{color:c.color,expected:color,border:c.borderTopWidth});
+  check(rect(e).height>=43.5,'cascade '+target+' All minimum 44px target',{height:rect(e).height});
+ }
+}
+function hostelChipChecks(){
+ const root=getComputedStyle(document.documentElement),nav=document.querySelector('#app .service-hostel-module .hostel-module-nav'),buttons=[...nav?.querySelectorAll(':scope > .service-btn')||[]],active=buttons.filter(e=>e.getAttribute('aria-pressed')==='true');
+ check(buttons.length===4&&active.length===1&&shown(active[0]),'cascade hostel four tabs and single visible selected');
+ if(active.length!==1)return;
+ const e=active[0],c=getComputedStyle(e),fill=tokenPaint('background',root.getPropertyValue('--uni-sel').trim()),shadow=tokenPaint('box-shadow',root.getPropertyValue('--uni-selsh').trim()),edge=colorValue(root.getPropertyValue('--uni-selbd').trim());
+ check(c.backgroundColor===fill.backgroundColor&&c.backgroundImage===fill.backgroundImage&&(c.backgroundImage!=='none'||!rgbaTransparent(c.backgroundColor)),'cascade selected hostel tab exact approved fill',{actual:[c.backgroundColor,c.backgroundImage],expected:[fill.backgroundColor,fill.backgroundImage]});
+ check(c.color==='rgb(255, 255, 255)'&&c.borderTopColor===edge&&c.boxShadow===shadow.boxShadow,'cascade selected hostel tab white text/approved border and shadow',{color:c.color,border:c.borderTopColor,expectedBorder:edge,shadow:c.boxShadow,expectedShadow:shadow.boxShadow});
+}
 function pillCheck(container,active,tag){
  if(!container||!active){check(false,'shell '+tag+' pill missing');return}
  const p=getComputedStyle(container,'::before'),c=getComputedStyle(container);
@@ -50,6 +72,7 @@ function pillCheck(container,active,tag){
  check(Math.abs(parseFloat(p.width)-active.offsetWidth)<=1.5&&Math.abs(parseFloat(p.height)-active.offsetHeight)<=1.5,'shell '+tag+' computed pill size',{width:p.width,height:p.height,expected:[active.offsetWidth,active.offsetHeight]});
 }
 function shellChecks(name,mode){
+ if(name==='service')serviceAllLinkChecks();
  const root=document.documentElement,body=document.body,wrap=document.querySelector('.wrap'),top=document.querySelector('.top-shell'),bar=document.querySelector('.topbar'),slot=document.getElementById('uni-header-slot'),schedule=document.querySelector('.schedule-shell'),app=document.getElementById('app'),status=document.getElementById('status-line'),tabs=document.getElementById('tabs'),footer=document.querySelector('.kgeu-footer');
  if(![wrap,top,bar,slot,schedule,app,status,tabs,footer].every(Boolean)){check(false,'shell actual outer structure missing');return}
  const rs=getComputedStyle(root),bs=getComputedStyle(body),ts=getComputedStyle(top),ss=getComputedStyle(schedule),fs=getComputedStyle(footer);

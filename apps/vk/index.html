@@ -5946,6 +5946,10 @@ html.uni-rc2 #uni-vk-sync-port .settings-section{min-width:0;margin:8px 0 0;padd
 html.uni-rc2 #uni-vk-sync-port :is(input,button,select){min-height:44px;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
 html.uni-rc2 #uni-vk-sync-attention{color:var(--uni-ed);font-weight:650}
 html.uni-rc2 #uni-vk-sync-attention[hidden]{display:none!important}
+
+/* Restore approved R4 link and selected hostel tab over legacy VK theme specificity. */
+html.uni-rc2:is(.tg-light,.tg-dark,.vk-light,.vk-dark) .uni-service-home .service-section-title>.service-btn[data-study-target]{min-height:44px!important;padding:0 8px!important;background:transparent!important;box-shadow:none!important;border:0!important;color:var(--uni-acct)!important}
+html.uni-rc2:is(.tg-light,.tg-dark,.vk-light,.vk-dark) .service-hostel-module .hostel-module-nav>.service-btn[aria-pressed="true"]{background:var(--uni-sel)!important;color:#fff!important;border-color:var(--uni-selbd)!important;box-shadow:var(--uni-selsh)!important}
 </style>
 <!-- Canonical R4 personal stylesheet is above, with native .open compatibility -->
 </head>

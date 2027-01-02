@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 SCRIPT_IDS = ('uni-r4-renderer', 'uni-r4-personal-routes', 'uni-r4-winter', 'uni-r4-appearance', 'uni-r4-editor-markup', 'uni-r4-shell-mount')
 SCRIPT_SHA256 = {'uni-r4-renderer':'7401cb8d4ffb8cf60d95fe2957550bda9ea6475ec5e20f4ac1220d22689f72a4','uni-r4-personal-routes':'3ea66773f0c7d7e7b82c7ddb0c19dd20936f87eb70f3323cc55d9d27e83a1563','uni-r4-appearance':'d6fb90564983b83de8d1262785dae27f1e6f169776fa79a873fedcdac07ac10d','uni-r4-editor-markup':'a2d1f209f3e93eeec406561a4689783dd438a41e0ac62abc662b7e269cd2313e','uni-r4-winter':'c9ddade9b86a337d4ca41b3dfdb3fb4db9ec819a192ca547956b1729a540e1ec','uni-r4-shell-mount':'55cd86379336d7caf3a8747f0c386d7c282ac07e22b88be19ca2c770da73df33'}
 APPROVED_PRIMARY={'tg':'d935b0212fa7980137fd2d139be713ddf2b2f1982e0e0767ccf64d62e694c254','vk':'1c760356a8a4d5bbabe9ddb3892e9c65437332431d4da876eaa15143506336b8'}
+NATIVE_COMPAT_SHA256={'tg':'d681af6f9f10287d8658236c1e291fa46918a31994efef5857794215f50695f4','vk':'759b1f480b097b59b82c1938217d21eb477d745b80fa439fe90393772072afbb'}
 APPROVED_LAYERS={'uni-r4-approved-group':'ff5bb4c87cc606ec7e9534465914f3cde3bcf19f2a7bfae562abde4f947414db','uni-r4-personal-layer':'04caef455760a3f9fd5f0732dbf9bab717676791c646f7fbf6d4794213c60b0e','uni-r4-approved-appearance':'0ebe9da8b637a595dd0a3a5e8d6d28e6b10ea30a507778c49f7e51b9f8876949'}
 FRAGMENTS={
  'reminders':(r"(    let body=Q\.reminders\(serviceData,today,.*?\n    return body\.replace\('<div class=\"service-page uni-legacy-r4-surface\">','<div class=\"service-page uni-legacy-r4-surface\">'\+fence\);\n)",'11aa699ee46f07f76d98cc764518fa7b0bc8cb0fe227e62fc00514fd14168db0'),
@@ -55,7 +56,7 @@ class Candidate(HTMLParser):
                 self.scripts[key]=content
     def verify(self,platform):
         if set(self.scripts)!=set(SCRIPT_IDS):raise ValueError('full-shell gate: candidate pure renderer/mount missing')
-        expected={'uni-r4-scoped-layer':APPROVED_PRIMARY[platform],**APPROVED_LAYERS}
+        expected={'uni-r4-scoped-layer':APPROVED_PRIMARY[platform],**APPROVED_LAYERS,'uni-r4-native-compat':NATIVE_COMPAT_SHA256[platform]}
         for key,digest in expected.items():
             items=[css for a,css in self.styles if a.get('id')==key]
             if len(items)!=1 or hashlib.sha256(items[0].encode()).hexdigest()!=digest:raise ValueError('full-shell gate: approved CSS digest mismatch '+key)
