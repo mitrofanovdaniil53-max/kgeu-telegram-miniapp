@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import unittest
@@ -103,7 +104,45 @@ class VkFrontendRegressionTest(unittest.TestCase):
         for rule in rules:
             self.assertIn(rule, self.html)
 
-        self.assertIn('class="hero-type replace">↻ Замена</div>', self.html)
+        # The R4 cards use a dedicated semantic replacement chip. Exercise the
+        # exact renderer for both native clients, not the unused legacy hero.
+        for relative in ("index.html", "apps/vk/index.html"):
+            with self.subTest(frontend=relative):
+                source = (ROOT / relative).read_text(encoding="utf-8")
+                renderer = re.search(r'<script id="uni-r4-renderer">(.*?)</script>', source, re.S)
+                self.assertIsNotNone(renderer)
+                script = renderer[1] + r"""
+const A = require('node:assert/strict'), R = module.exports;
+const lesson = {date:'2027-01-03',start:'10:00',end:'11:00',teacher:'Fixture',
+  teacherId:12,subject:'Synthetic',room:'X',type:'lek'};
+const badge = '<span class="uni-replacement">↻ Замена</span>';
+for (const month of [false,true]) for (const showTypes of [false,true]) {
+  const options = {month,today:!month,now:630,settings:{showTypes},logicalKey:()=>1};
+  const replaced = R.card({...lesson,replacement:true}, options);
+  A.equal(replaced.split(badge).length,2);
+  A(!R.card({...lesson,replacement:false},options).includes(badge));
+  A(replaced.includes('data-lesson-id="2027-01-03_10:00_12"'));
+  if (!month) A(replaced.includes('uni-live'));
+  if (showTypes) A(replaced.includes('Лекция'));
+}
+"""
+                result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                scoped = re.search(r'<style id="uni-r4-scoped-layer"[^>]*>(.*?)</style>', source, re.S)
+                self.assertIsNotNone(scoped)
+                # Opaque chip backgrounds remove dependence on the card's
+                # gradient, ordinary/active state, seasonal theme or host tint.
+                for selector in (
+                    ".uni-legacy-r4-surface .uni-type .uni-replacement",
+                    "html.tg-dark .uni-legacy-r4-surface .uni-type .uni-replacement,html.vk-dark .uni-legacy-r4-surface .uni-type .uni-replacement",
+                ):
+                    rule = re.search(r"(?:^|\n)" + re.escape(selector) + r"\{([^{}]+)\}", scoped[1])
+                    self.assertIsNotNone(rule)
+                    fg = re.search(r"(?:^|;)color:(#[0-9a-f]{6})(?:;|$)", rule[1])
+                    bg = re.search(r"(?:^|;)background:(#[0-9a-f]{6})(?:;|$)", rule[1])
+                    self.assertIsNotNone(fg)
+                    self.assertIsNotNone(bg)
+                    self.assertGreaterEqual(contrast(fg[1], bg[1]), 4.5)
 
         text_pairs = [
             ("#15803d", "#ffffff"),
@@ -142,7 +181,13 @@ class VkFrontendRegressionTest(unittest.TestCase):
             self.html,
         )
         self.assertNotIn("INSTITUTE_NAME = resolvedInstitute || INSTITUTE_NAME || '';", self.html)
-        self.assertIn("ИЦТЭ · М-1-25", self.html)
+        # Before the native runtime resolves the selected group, avoid a false
+        # default identity. Actual default and non-default labels are tested
+        # below in both header and settings nodes.
+        self.assertIn('id="settings-current-group">Не выбрана</div>', self.html)
+        self.assertIn("const DEFAULT_GROUP_ID = 14541;", self.html)
+        self.assertIn("const DEFAULT_GROUP_NAME = 'М-1-25';", self.html)
+        self.assertIn("const DEFAULT_INSTITUTE_NAME = 'ИЦТЭ';", self.html)
 
 
     def test_real_group_switch_resets_missing_institute_and_restores_default_institute(self):
@@ -152,25 +197,43 @@ class VkFrontendRegressionTest(unittest.TestCase):
         start = self.html.index("  async function switchGroup(id,name,meta) {")
         end = self.html.index("  window.kgeuApplySharedProfile = async function(", start)
         switch_function = self.html[start:end]
+        def function(marker):
+            start = self.html.index(marker)
+            # All selected functions have the same legacy two-space closing
+            # indentation; inner blocks close at a deeper indent.
+            end = self.html.index("\n  }", start) + 4
+            return self.html[start:end]
+
+        group_runtime = "\n".join([
+            self.html[self.html.index("let uniR4GroupGeneration="):
+                      self.html.index("  function saveActiveGroup(", self.html.index("let uniR4GroupGeneration="))],
+            function("function normalizeGroupText(value)"),
+            function("function updateGroupLabel()"),
+        ])
         script = "\n".join([
             "const assert = require('node:assert/strict');",
             "const DEFAULT_GROUP_ID = 14541, DEFAULT_GROUP_NAME = 'М-1-25', DEFAULT_INSTITUTE_NAME = 'ИЦТЭ';",
             "const FIRST_STUDY = new Date('2026-09-02T00:00:00');",
-            "let activeGroupId, GROUP_NAME, INSTITUTE_NAME, CACHE_KEY, allLessons, loadedMonths, selectedDate, weekAnchor, weekSelected, teacherView, lastUpdated, renderedLabel;",
-            "function updateGroupLabel() { renderedLabel = (INSTITUTE_NAME || (activeGroupId === DEFAULT_GROUP_ID ? DEFAULT_INSTITUTE_NAME : 'КГЭУ')) + ' · ' + GROUP_NAME; }",
-            "function setActiveGroup(id, name) { activeGroupId = Number(id); GROUP_NAME = name; CACHE_KEY = 'kgeu_rasp_vk_v2_' + activeGroupId; updateGroupLabel(); }",
+            "let activeGroupId, GROUP_NAME, INSTITUTE_NAME, CACHE_KEY, allLessons, loadedMonths, selectedDate, weekAnchor, weekSelected, teacherView, lastUpdated;",
+            "let __uniOpenEpoch=0, __uniTeacherEpoch=0, __uniRenderEpoch=0, __uniTeacherStatus='';",
+            "function setBackButton() {}",
+            group_runtime,
             "function saveActiveGroup() {} function rememberGroup() {} function updateStatusLine() {} function closeGroupModal() {} function renderSavedGroups() {} function toast() {}",
             "function isoDate() { return '2026-11-05'; } function escapeHtml(value) { return String(value); }",
             "async function fetchRasp(args) { return { groupInfo: { name: args.idGroup === DEFAULT_GROUP_ID ? DEFAULT_GROUP_NAME : 'Группа ' + args.idGroup } }; }",
             "async function refresh() {}",
-            "const document = { getElementById(id) { return id === 'tabs' ? { style: {} } : { innerHTML: '' }; } };",
+            "const nodes = {'tabs':{style:{}},'app':{innerHTML:''},'group-sub':{},'settings-current-group':{}};",
+            "const document = { getElementById(id) { return nodes[id] || null; } };",
             switch_function,
             "async function scenario(id, previousInstitute, expectedInstitute, expectedLabel) {",
             "  activeGroupId = DEFAULT_GROUP_ID; GROUP_NAME = DEFAULT_GROUP_NAME; INSTITUTE_NAME = previousInstitute; CACHE_KEY = 'old';",
             "  allLessons = []; loadedMonths = {}; selectedDate = null; weekAnchor = null; weekSelected = null; teacherView = null; lastUpdated = null;",
+            "  const before = uniR4GroupScope();",
             "  await switchGroup(id, '', null);",
             "  assert.equal(INSTITUTE_NAME, expectedInstitute);",
-            "  assert.equal(renderedLabel, expectedLabel);",
+            "  assert.equal(nodes['group-sub'].textContent, expectedLabel);",
+            "  assert.equal(nodes['settings-current-group'].textContent, expectedLabel);",
+            "  assert.equal(uniR4GroupCurrent(before), false);",
             "}",
             "(async () => {",
             "  await scenario(99, 'ИЦТЭ', '', 'КГЭУ · Группа 99');",

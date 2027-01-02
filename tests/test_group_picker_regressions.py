@@ -31,10 +31,40 @@ class GroupPickerRegressionTest(unittest.TestCase):
             source = (ROOT / relative).read_text(encoding="utf-8")
             with self.subTest(frontend=relative):
                 self.assertIn(expected, source)
-                start = source.index("async function buildUniversityTeacherIndex()")
+                start = source.index("async function buildUniversityTeacherIndex(forceRefresh=false)")
                 end = source.index("})().finally(", start)
                 builder = source[start:end]
-                self.assertIn("fetchWithTimeout(TEACHER_DIRECTORY_API", builder)
+                self.assertEqual(builder.count("fetchWithTimeout(TEACHER_DIRECTORY_API"), 1)
+                self.assertIn("if(teacherIndexPromise)return teacherIndexPromise;", builder)
+                self.assertIn("const cached=forceRefresh?null:readTeacherIndexCache();", builder)
+                script = source[start:source.index("\n  }", end) + 4] + r"""
+const assert = require('node:assert/strict');
+const TEACHER_DIRECTORY_API = '/synthetic-teachers';
+let teacherIndexPromise = null, universityTeacherIndex = null;
+const cached = [{id:1,name:'Cached',groups:[]}], fresh = [{id:2,name:'Fresh',groups:[]}];
+let requests = [], saveCalls = 0, release;
+const document = {getElementById: () => null};
+const readTeacherIndexCache = () => cached;
+const saveTeacherIndexCache = rows => { assert.deepEqual(rows,fresh); saveCalls++; };
+const formatTeacherFullName = s => s;
+const fetchWithTimeout = (...args) => {
+  requests.push(args);
+  return new Promise(resolve => { release = () => resolve({ok:true,json:async()=>({data:fresh})}); });
+};
+(async()=>{
+  assert.deepEqual(await buildUniversityTeacherIndex(),cached);
+  assert.equal(requests.length,0);
+  const a=buildUniversityTeacherIndex(true), b=buildUniversityTeacherIndex(true);
+  assert.deepEqual(requests,[['/synthetic-teachers',null,12000]]);
+  release();
+  assert.deepEqual(await a,fresh);
+  assert.deepEqual(await b,fresh);
+  assert.equal(saveCalls,1);
+  assert.equal(teacherIndexPromise,null);
+})().catch(e=>{ console.error(e); process.exitCode=1; });
+"""
+                result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 # The old index scanned every group for every weekday (~3300 requests)
                 # and called an undefined helper, so it never found anyone.
                 self.assertNotIn("fetchRasp(", builder)
